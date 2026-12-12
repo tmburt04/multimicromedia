@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add the prerendered TypeScript/React website, local compression playground with eight generated samples, and SAM-managed private S3/CloudFront hosting.
+- Include the `esnext.disposable` library reference in packaged WASM declarations so strict ES2022 TypeScript consumers can resolve `Symbol.dispose`.
+- Distribute a verified prebuilt npm archive from the project website while the registry package name is unpublished.
 - Accept encoded inputs through 200 MiB inclusive. Stream ordered chunks into one reserved WASM buffer with `CompressionInput`. Reuse file analysis across validation and compression.
 - Encode eligible lossless PNGs by row and untransformed packed 8-bit or 16-bit TIFFs by strip when converting to PNG. Reduce copies in JPEG decoding, result access and browser downloads. Compute only the visible region for cover resizing.
 - Change the default lossless PNG effort at quality 80 to level 6. For more compression effort, set `png.compression_level` to 9. Explicit levels still take precedence. See [measurements](eval/README.md) for the size and time tradeoff.

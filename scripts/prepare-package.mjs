@@ -24,7 +24,17 @@ for (const [source, target, name] of [['web', 'web', 'mmm-js'], ['nodejs', 'node
     }
     await mkdir(targetDir, { recursive: true });
     for (const file of await readdir(sourceDir)) {
-        if (file === 'package.json' || /\.(js|wasm|d\.ts)$/.test(file)) await copyFile(join(sourceDir, file), join(targetDir, file));
+        if (file === 'package.json' || /\.(js|wasm|d\.ts)$/.test(file)) {
+            await copyFile(join(sourceDir, file), join(targetDir, file));
+            if (file.endsWith('.d.ts')) {
+                const declarations = await readFile(join(targetDir, file), 'utf8');
+                // wasm-bindgen emits explicit resource-management methods. Include
+                // their types even when a consumer targets an earlier JS library.
+                if (declarations.includes('[Symbol.dispose]')) {
+                    await writeFile(join(targetDir, file), `/// <reference lib="esnext.disposable" />\n${declarations}`);
+                }
+            }
+        }
     }
 }
 const wasm = createRequire(import.meta.url)('../dist/node/mmm-node.js');

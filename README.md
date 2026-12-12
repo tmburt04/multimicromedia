@@ -2,15 +2,15 @@
 
 Local file compression and media conversion. Raster, SVG, gzip, and ZIP run in Rust/WebAssembly. Audio, video, AVIF, and HEIC use an external FFmpeg bridge.
 
-[Demo](https://notschmee.com/widgets/image-compression)
+[Website and playground](https://multimicromedia.com)
 
 ## Install
 
 ```bash
-npm install multimicromedia
+npm install https://multimicromedia.com/downloads/multimicromedia-0.2.1.tgz
 ```
 
-Published packages include prebuilt WASM. Raster and archive compression need no Rust toolchain and no FFmpeg.
+Release archives include prebuilt WASM. The package name is not currently published on the npm registry; install the hosted archive or build and pack this repository locally. Raster and archive compression need no Rust toolchain and no FFmpeg.
 
 ```javascript
 import { readFile, writeFile } from 'node:fs/promises';
@@ -179,6 +179,23 @@ Reports stay under ignored `target/`. `npm run corpus -- --reuse` checks recorde
 
 ## License
 
-MIT. Sponsored by [notschmee](https://notschmee.com).
+MIT. Supported by [Limestone Labs](https://limestonelabs.io).
+
+## Website
+
+The landing page and local compression playground live in `web/`. They use TypeScript, React, Vite, and Helmet with build-time prerendering. The real Rust/WASM engine runs in a disposable browser worker; selected files never upload. Samples are generated in the browser. The lightweight demo has 20 MiB input and 20-megapixel still-image limits, and does not load FFmpeg.
+
+```bash
+npm ci --prefix web --ignore-scripts
+npm run build:all -- release -- --locked
+npm --prefix web run build
+npm --prefix web run preview
+```
+
+Open the printed localhost address. `npm --prefix web run dev` enables live development after building the browser WASM. When Homebrew Rust shadows Rustup on macOS, put `$HOME/.cargo/bin` first on `PATH` so `wasm-pack` can find the installed WASM target.
+
+Production builds emit complete HTML, canonical and social metadata, structured data, a sitemap, robots.txt, an informational llms.txt, and an exact-hash CSP. Fonts and engine assets are self-hosted; no analytics or remote script CDN is used. `llms.txt` is a convenience for machine readers, not a ranking mechanism. The content and metadata describe actual library behavior, including unchanged results and FFmpeg requirements.
+
+AWS SAM infrastructure and deployment instructions are in [infra/README.md](infra/README.md). Public-repository and file-handling boundaries are in [SECURITY.md](SECURITY.md). The frontend is private in npm and is not included in the library's publish allowlist.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development and release checks.

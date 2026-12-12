@@ -37,3 +37,13 @@ npm-debug.log*
 
 # wasm-pack
 .wasm-pack/
+
+# Public website and local deployment state
+.env.*
+!.env.example
+.aws-sam/
+samconfig*.toml
+web/.generated/
+web/.prerender/
+*.pem
+*.key

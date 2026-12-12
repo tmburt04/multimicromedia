@@ -1,0 +1,72 @@
+name: Website build and infrastructure validation
+
+on:
+  pull_request:
+    paths:
+      - "web/**"
+      - "infra/**"
+      - "src/**"
+      - "scripts/build.mjs"
+      - "Cargo.*"
+      - "package*.json"
+      - ".github/workflows/website.yml"
+  push:
+    branches: [main, master]
+    paths:
+      - "web/**"
+      - "infra/**"
+      - "src/**"
+      - "scripts/build.mjs"
+      - "Cargo.*"
+      - "package*.json"
+      - ".github/workflows/website.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out source without persisted credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Use Node.js 22
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Set up Rust and WebAssembly target
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - name: Install pinned wasm-pack
+        run: cargo install wasm-pack --version 0.14.0 --locked
+      - name: Install reviewed frontend dependencies
+        run: npm ci --prefix web --ignore-scripts
+      - name: Build all library package targets
+        run: npm run build:all -- release -- --locked
+      - name: Typecheck, build, and prerender website
+        run: npm --prefix web run build
+        env:
+          VITE_SITE_URL: https://multimicromedia.com
+      - name: Check deployment helper syntax
+        run: node --check infra/deploy.mjs
+      - name: Set up SAM CLI
+        uses: aws-actions/setup-sam@f84ec7d548307efafe33230528756de3c5841a17 # v2
+        with:
+          use-installer: true
+          version: "1.175.0"
+      - name: Validate SAM template
+        run: sam validate --lint --template-file infra/template.yaml --region us-east-1
+      - name: Audit production dependencies
+        run: npm audit --prefix web --omit=dev --audit-level=high

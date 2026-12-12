@@ -47,6 +47,7 @@ Rules:
 Conditions:
   HasDomain: !Not [!Equals [!Ref DomainName, ""]]
   HasRedirectDomain: !Not [!Equals [!Ref RedirectDomainName, ""]]
+  IsProjectDomain: !Equals [!Ref DomainName, "multimicromedia.com"]
 
 Resources:
   SiteBucket:
@@ -273,6 +274,17 @@ Resources:
             ResponseCode: 404
             ResponsePagePath: /404.html
             ErrorCachingMinTTL: 30
+
+  ProjectDomainTxt:
+    Type: AWS::Route53::RecordSet
+    Condition: IsProjectDomain
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: TXT
+      TTL: "300"
+      ResourceRecords:
+        - '"google-site-verification=tRwE9wTqnWUX3rDzYace1799y6NhWj8KmCSUmIC2Hxc"'
 
   CanonicalDns:
     Type: AWS::Route53::RecordSetGroup

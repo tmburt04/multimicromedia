@@ -2,34 +2,112 @@ mod avif;
 mod gif;
 mod jpeg;
 mod png;
+mod portable;
 mod quantize;
+mod resize;
 mod svg;
+mod tiff;
 mod webp;
 
 pub use avif::*;
 pub use gif::*;
 pub use jpeg::*;
 pub use png::*;
+pub(crate) use resize::ResizePlan;
 pub use svg::*;
 pub use webp::*;
 
+use crate::compression::output::LimitedOutput;
 use crate::config::{CompressionConfig, OutputFormat};
+use crate::detection::{FileAnalysis, FileFormat};
 use crate::error::{CompressionError, Result};
-use image::{DynamicImage, ImageReader};
-use std::io::Cursor;
+use image::{metadata::Orientation, DynamicImage, ImageDecoder, ImageEncoder, ImageReader};
+use std::io::{Cursor, Write};
+
+/// None means the source should be retained, without allocating a second copy.
+pub(crate) async fn encode_candidate(
+    data: &[u8],
+    analysis: &FileAnalysis,
+    config: &CompressionConfig,
+) -> Result<Option<Vec<u8>>> {
+    if analysis.retain_image() {
+        return Ok(None);
+    }
+    let output = config
+        .output_format
+        .or_else(|| super::default_output(analysis))
+        .ok_or_else(|| CompressionError::UnsupportedFormat {
+            detected: analysis.format.extension().into(),
+            fallback: None,
+        })?;
+    match analysis.format {
+        FileFormat::Gif if output == OutputFormat::Gif => {
+            return gif::encode_gif(data, analysis, config)
+        }
+        _ if analysis.is_animated == Some(true) => return Ok(None),
+        FileFormat::Tiff
+            if output == OutputFormat::Png
+                && matches!(analysis.bit_depth, Some(8 | 16))
+                && config.resize.is_none()
+                && config.crop.is_none() =>
+        {
+            let png = config.get_png_config();
+            if !png.quantize {
+                if let Some(strips) = tiff::PngStrips::open(data)? {
+                    return strips.encode(png.compression_level, data.len());
+                }
+            }
+        }
+        FileFormat::Png
+            if config.resize.is_none()
+                && config.crop.is_none()
+                && png::png_orientation(data)? == Orientation::NoTransforms =>
+        {
+            if output == OutputFormat::Png {
+                return png::optimize_png(data, config);
+            }
+            if output == OutputFormat::Avif && analysis.has_alpha == Some(false) {
+                return avif::encode_avif(data, data.len(), config).await;
+            }
+        }
+        _ => {}
+    }
+    let (img, metadata) = if analysis.format.requires_ffmpeg() {
+        let img = avif::decode_frame(data, config, analysis.format.is_video()).await?;
+        (img, RasterMetadata::default())
+    } else {
+        decode_image_with_metadata(data, config.preserve_metadata)?
+    };
+    transform_and_encode(img, metadata, output, config, data.len()).await
+}
+
+async fn transform_and_encode(
+    img: DynamicImage,
+    metadata: RasterMetadata,
+    output: OutputFormat,
+    config: &CompressionConfig,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    let img = apply_transforms(img, config)?;
+    if output == OutputFormat::Avif {
+        let png = avif::prepare_avif(&img)?;
+        drop(img);
+        return avif::encode_avif(&png, limit, config).await;
+    }
+    encode_image_with_metadata(&img, output, config, metadata, limit)
+}
 
 pub async fn compress_generic(
     data: &[u8],
     config: &CompressionConfig,
     output_format: Option<OutputFormat>,
 ) -> Result<Vec<u8>> {
-    let img = apply_transforms(decode_image(data)?, config)?;
-    let output = encode_image(&img, output_format.unwrap_or(OutputFormat::Png), config)?;
-    Ok(if output.len() <= data.len() {
-        output
-    } else {
-        data.to_vec()
-    })
+    let (img, metadata) = decode_image_with_metadata(data, config.preserve_metadata)?;
+    let output = output_format.unwrap_or(OutputFormat::Png);
+    let encoded = transform_and_encode(img, metadata, output, config, data.len()).await?;
+    Ok(encoded
+        .filter(|v| v.len() <= data.len())
+        .unwrap_or_else(|| data.to_vec()))
 }
 
 pub async fn compress_heic(
@@ -41,28 +119,145 @@ pub async fn compress_heic(
 }
 
 pub fn decode_image(data: &[u8]) -> Result<DynamicImage> {
-    let mut reader = ImageReader::new(Cursor::new(data))
-        .with_guessed_format()
-        .map_err(|e| CompressionError::DecodeFailed {
-            format: "image".into(),
-            detail: e.to_string(),
-        })?;
-    reader.limits(decode_limits());
-    reader.decode().map_err(|error| match error {
+    decode_image_with_metadata(data, false).map(|(image, _)| image)
+}
+
+#[derive(Default)]
+pub(super) struct RasterMetadata {
+    icc: Option<Vec<u8>>,
+    exif: Option<Vec<u8>>,
+    png_color: Option<::png::Info<'static>>,
+}
+
+fn matching_icc(icc: Option<Vec<u8>>, grayscale: bool) -> Option<Vec<u8>> {
+    icc.filter(|profile| profile.get(16..20) == Some(if grayscale { b"GRAY" } else { b"RGB " }))
+}
+
+fn reserved<T>(count: usize) -> Result<Vec<T>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| CompressionError::MemoryLimitExceeded)?;
+    Ok(values)
+}
+
+fn image_decode_error(error: image::ImageError) -> CompressionError {
+    match error {
         image::ImageError::Limits(_) => CompressionError::MemoryLimitExceeded,
         _ => CompressionError::DecodeFailed {
             format: "image".into(),
             detail: error.to_string(),
         },
-    })
+    }
 }
 
-pub(super) fn decode_limits() -> image::Limits {
+fn decode_image_with_metadata(
+    data: &[u8],
+    preserve_metadata: bool,
+) -> Result<(DynamicImage, RasterMetadata)> {
+    crate::progress::stage(
+        "decode",
+        "Decoding image",
+        "Reading the source pixels. This decoder does not report a percentage.",
+    );
+    // The image crate's prefix sniffer does not inspect the TGA footer or BigTIFF.
+    let format = FileFormat::detect(data);
+    if format == FileFormat::Jpeg {
+        return jpeg::decode_jpeg(data, preserve_metadata);
+    }
+    let source_exif = match format {
+        FileFormat::Png => png::png_exif(data)?,
+        FileFormat::Webp => crate::analysis::validate_webp_chunks(data)?,
+        _ => None,
+    };
+    let codec = image::ImageFormat::from_extension(format.extension()).ok_or_else(|| {
+        CompressionError::UnsupportedFormat {
+            detected: format.extension().into(),
+            fallback: None,
+        }
+    })?;
+    let mut reader = ImageReader::with_format(Cursor::new(data), codec);
+    reader.limits(decode_limits());
+    let mut decoder = reader.into_decoder().map_err(image_decode_error)?;
+    // into_decoder sets codec limits but does not reserve the decoded output,
+    // unlike ImageReader::decode. Account for both before allocating pixels.
+    let mut limits = decode_limits();
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(image_decode_error)?;
+    decoder.set_limits(limits).map_err(image_decode_error)?;
+    let orientation = if let Some(orientation) = source_exif.and_then(Orientation::from_exif_chunk)
+    {
+        orientation
+    } else {
+        decoder.orientation().map_err(image_decode_error)?
+    };
+    let mut exif = if !preserve_metadata {
+        None
+    } else if let Some(data) = source_exif {
+        Some(data.to_vec())
+    } else {
+        decoder.exif_metadata().map_err(image_decode_error)?
+    };
+    if let Some(exif) = &mut exif {
+        // Pixels are normalized below. Leaving this tag intact rotates them twice.
+        let _ = Orientation::remove_from_exif_chunk(exif);
+    }
+    // Color profiles affect appearance, even when descriptive metadata is stripped.
+    // The decoders convert CMYK to RGB; a CMYK profile cannot label those pixels.
+    let icc = decoder
+        .icc_profile()
+        .map_err(image_decode_error)?
+        .filter(|profile| matches!(profile.get(16..20), Some(b"RGB " | b"GRAY")));
+    let png_color = if format == FileFormat::Png {
+        let reader = ::png::Decoder::new_with_limits(
+            Cursor::new(data),
+            ::png::Limits {
+                bytes: (memory_budget() / 4) as usize,
+            },
+        )
+        .read_info()
+        .map_err(|error| CompressionError::DecodeFailed {
+            format: "PNG".into(),
+            detail: error.to_string(),
+        })?;
+        let source = reader.info();
+        let mut info = ::png::Info::default();
+        info.source_gamma = source.source_gamma;
+        info.source_chromaticities = source.source_chromaticities;
+        info.srgb = source.srgb;
+        Some(info)
+    } else {
+        None
+    };
+    let packed = if format == FileFormat::Tiff && decoder.total_bytes() >= 1024 * 1024 {
+        tiff::decode_packed(data, &decoder)?
+    } else {
+        None
+    };
+    let mut img = match packed {
+        Some(img) => img,
+        None => DynamicImage::from_decoder(decoder).map_err(image_decode_error)?,
+    };
+    img.apply_orientation(orientation);
+    Ok((
+        img,
+        RasterMetadata {
+            icc,
+            exif,
+            png_color,
+        },
+    ))
+}
+
+pub(crate) fn decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     // Leave room for the source, encoder workspace and transformed pixel buffers.
     limits.max_alloc = Some(memory_budget() / 4);
     limits
 }
+
+pub(crate) const MAX_PALETTE_PIXELS: u64 = memory_budget() / 32;
 
 pub(super) const fn memory_budget() -> u64 {
     crate::config::MAX_WASM_MEMORY_MB as u64 * 1024 * 1024
@@ -97,126 +292,39 @@ pub fn apply_transforms(mut img: DynamicImage, config: &CompressionConfig) -> Re
     }
     if let Some(ref crop) = config.crop {
         if crop.x != 0 || crop.y != 0 || crop.width != img.width() || crop.height != img.height() {
+            crate::progress::stage(
+                "transform",
+                "Cropping image",
+                "Extracting the requested image region.",
+            );
             img = img.crop_imm(crop.x, crop.y, crop.width, crop.height);
         }
     }
 
-    if let Some(ref resize) = config.resize {
-        let (orig_w, orig_h) = (img.width(), img.height());
-        let (new_w, new_h) = calculate_resize_dimensions(
-            orig_w,
-            orig_h,
-            resize.width,
-            resize.height,
-            resize.preserve_aspect,
-            resize.mode,
-        )?;
-
-        let (new_w, new_h) = (new_w.max(1), new_h.max(1));
-        if new_w != orig_w || new_h != orig_h {
-            validate_resize_workspace(orig_w, orig_h, new_w, new_h, img.color().bytes_per_pixel())?;
-            img = img.resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3);
-        }
-        if resize.preserve_aspect
-            && matches!(
-                resize.mode,
-                crate::config::ResizeMode::Fill | crate::config::ResizeMode::Cover
-            )
-        {
-            if let (Some(w), Some(h)) = (resize.width, resize.height) {
-                if new_w != w || new_h != h {
-                    img = img.crop_imm((new_w - w) / 2, (new_h - h) / 2, w, h);
-                }
-            }
+    if let Some(config) = &config.resize {
+        let source = (img.width(), img.height());
+        let plan = ResizePlan::new(source, config, img.color().bytes_per_pixel())?;
+        if plan.scaled != source {
+            img = resize::resize(&img, plan)?;
+        } else if plan.output != source {
+            // A 1:1 center crop must retain even RGB under transparent pixels.
+            let (w, h) = plan.output;
+            img = img.crop_imm((source.0 - w) / 2, (source.1 - h) / 2, w, h);
         }
     }
 
     Ok(img)
 }
 
-/// Shared allocation guard; preflight uses a one-byte lower bound until decoding.
-pub(crate) fn validate_resize_workspace(
-    orig_w: u32,
-    orig_h: u32,
-    new_w: u32,
-    new_h: u32,
-    bytes_per_pixel: u8,
-) -> Result<()> {
-    if (orig_w, orig_h) == (new_w, new_h) {
-        return Ok(());
+fn has_transparency(img: &DynamicImage) -> bool {
+    match img {
+        DynamicImage::ImageLumaA8(buffer) => buffer.pixels().any(|pixel| pixel[1] != 255),
+        DynamicImage::ImageRgba8(buffer) => buffer.pixels().any(|pixel| pixel[3] != 255),
+        DynamicImage::ImageLumaA16(buffer) => buffer.pixels().any(|pixel| pixel[1] != 65535),
+        DynamicImage::ImageRgba16(buffer) => buffer.pixels().any(|pixel| pixel[3] != 65535),
+        DynamicImage::ImageRgba32F(buffer) => buffer.pixels().any(|pixel| pixel[3] != 1.0),
+        _ => false,
     }
-    // The resampler holds source, destination and an RGBA f32 intermediate.
-    let pixels =
-        (u64::from(orig_w) * u64::from(orig_h)).checked_add(u64::from(new_w) * u64::from(new_h));
-    let working_bytes = pixels
-        .and_then(|pixels| pixels.checked_mul(u64::from(bytes_per_pixel)))
-        .zip((u64::from(orig_w) * u64::from(new_h)).checked_mul(16))
-        .and_then(|(pixels, intermediate)| pixels.checked_add(intermediate));
-    if working_bytes.is_none_or(|bytes| bytes > memory_budget() / 2) {
-        return Err(CompressionError::MemoryLimitExceeded);
-    }
-    Ok(())
-}
-
-pub(crate) fn calculate_resize_dimensions(
-    orig_w: u32,
-    orig_h: u32,
-    target_w: Option<u32>,
-    target_h: Option<u32>,
-    preserve_aspect: bool,
-    mode: crate::config::ResizeMode,
-) -> Result<(u32, u32)> {
-    use crate::config::ResizeMode;
-
-    let scaled = |numerator: u64, denominator: u32, round_up: bool| -> Result<u32> {
-        let value = if round_up {
-            numerator.div_ceil(u64::from(denominator))
-        } else {
-            numerator / u64::from(denominator)
-        };
-        u32::try_from(value.max(1)).map_err(|_| CompressionError::MemoryLimitExceeded)
-    };
-    Ok(match (target_w, target_h) {
-        (Some(w), Some(h)) => {
-            if !preserve_aspect || mode == ResizeMode::Exact {
-                (w, h)
-            } else {
-                let wider = u64::from(w) * u64::from(orig_h) > u64::from(h) * u64::from(orig_w);
-                match mode {
-                    ResizeMode::Fit => {
-                        if wider {
-                            (scaled(u64::from(h) * u64::from(orig_w), orig_h, false)?, h)
-                        } else {
-                            (w, scaled(u64::from(w) * u64::from(orig_h), orig_w, false)?)
-                        }
-                    }
-                    ResizeMode::Fill | ResizeMode::Cover => {
-                        if wider {
-                            (w, scaled(u64::from(w) * u64::from(orig_h), orig_w, true)?)
-                        } else {
-                            (scaled(u64::from(h) * u64::from(orig_w), orig_h, true)?, h)
-                        }
-                    }
-                    ResizeMode::Exact => (w, h),
-                }
-            }
-        }
-        (Some(w), None) => {
-            if preserve_aspect {
-                (w, scaled(u64::from(w) * u64::from(orig_h), orig_w, false)?)
-            } else {
-                (w, orig_h)
-            }
-        }
-        (None, Some(h)) => {
-            if preserve_aspect {
-                (scaled(u64::from(h) * u64::from(orig_w), orig_h, false)?, h)
-            } else {
-                (orig_w, h)
-            }
-        }
-        (None, None) => (orig_w, orig_h),
-    })
 }
 
 pub fn encode_image(
@@ -224,114 +332,146 @@ pub fn encode_image(
     format: OutputFormat,
     config: &CompressionConfig,
 ) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
+    encode_image_with_metadata(
+        img,
+        format,
+        config,
+        RasterMetadata::default(),
+        (memory_budget() / 4) as usize,
+    )?
+    .ok_or(CompressionError::MemoryLimitExceeded)
+}
 
-    match format {
-        OutputFormat::Png => {
-            let cfg = config.get_png_config();
-            encode_png_image(img, &cfg, &mut output)?;
-            output = png::optimize_png(&output, config)?;
-        }
+/// Apply limits to the final dimensions, after crop, orientation and resize.
+/// A small grayscale source can still require an enormous RGBA conversion.
+pub(crate) fn check_output_size(format: OutputFormat, width: u32, height: u32) -> Result<()> {
+    let max_side = match format {
+        OutputFormat::Ico => 256,
+        OutputFormat::Webp => 16_384,
+        OutputFormat::Jpeg | OutputFormat::Gif | OutputFormat::Tga => u16::MAX as u32,
+        _ => u32::MAX,
+    };
+    let max_pixels = match format {
+        OutputFormat::Gif => MAX_PALETTE_PIXELS,
+        OutputFormat::Webp | OutputFormat::Qoi | OutputFormat::Tga => memory_budget() / 16,
+        _ => u64::MAX,
+    };
+    let reason = if width.max(height) > max_side {
+        format!(
+            "{} allows at most {max_side} pixels per side",
+            format.extension()
+        )
+    } else if u64::from(width) * u64::from(height) > max_pixels {
+        format!(
+            "{} exceeds the {max_pixels}-pixel conversion budget",
+            format.extension()
+        )
+    } else {
+        return Ok(());
+    };
+    Err(CompressionError::InvalidConfig {
+        field: "output_format".into(),
+        reason: format!("{reason} at {width} x {height}; resize to fit or choose another format"),
+    })
+}
+
+fn encode_image_with_metadata(
+    img: &DynamicImage,
+    format: OutputFormat,
+    config: &CompressionConfig,
+    mut metadata: RasterMetadata,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    crate::progress::stage(
+        "encode",
+        "Encoding image",
+        "Writing the selected output format. This encoder does not report a percentage.",
+    );
+    check_output_size(format, img.width(), img.height())?;
+    let mut output = LimitedOutput::new(limit);
+    if config.crop.is_some() || config.resize.is_some() {
+        // EXIF may include stale dimensions and thumbnails after a transform.
+        metadata.exif = None;
+    }
+
+    let encoded = match format {
+        OutputFormat::Png => return png::encode_dynamic_image(img, config, metadata, limit),
         OutputFormat::Jpeg => {
             let cfg = config.get_jpeg_config();
-            encode_jpeg_image(img, &cfg, &mut output)?;
+            encode_jpeg_image(img, &cfg, &mut output, metadata)
         }
-        OutputFormat::Webp => {
-            encode_webp_image(img, &mut output)?;
-        }
+        OutputFormat::Webp => encode_webp_image(img, &mut output, metadata),
         OutputFormat::Gif => {
-            // Single frame GIF - use image crate's GIF encoder
-            image::DynamicImage::ImageRgba8(img.to_rgba8())
-                .write_to(&mut Cursor::new(&mut output), image::ImageFormat::Gif)
-                .map_err(|e| CompressionError::EncodeFailed {
-                    format: "GIF".to_string(),
-                    detail: e.to_string(),
-                })?;
+            let converted;
+            let rgba = match img.as_rgba8() {
+                Some(buffer) => buffer,
+                None => {
+                    converted = img.to_rgba8();
+                    &converted
+                }
+            };
+            return gif::quantize_gif_frame(rgba, config.get_gif_config().max_colors, limit);
         }
         OutputFormat::Bmp => {
-            img.write_to(&mut Cursor::new(&mut output), image::ImageFormat::Bmp)
+            if u64::from(img.width()) * u64::from(img.height()) >= limit as u64 {
+                return Ok(None);
+            }
+            img.write_to(&mut output, image::ImageFormat::Bmp)
                 .map_err(|e| CompressionError::EncodeFailed {
                     format: "BMP".to_string(),
                     detail: e.to_string(),
-                })?;
+                })
         }
-        OutputFormat::Tiff => {
-            // TIFF's encoder accepts RGBA but not grayscale+alpha; retain depth and alpha.
-            let converted = match img {
-                DynamicImage::ImageLumaA8(_) => Some(DynamicImage::ImageRgba8(img.to_rgba8())),
-                DynamicImage::ImageLumaA16(_) => Some(DynamicImage::ImageRgba16(img.to_rgba16())),
-                _ => None,
-            };
-            converted
-                .as_ref()
-                .unwrap_or(img)
-                .write_to(&mut Cursor::new(&mut output), image::ImageFormat::Tiff)
-                .map_err(|e| CompressionError::EncodeFailed {
-                    format: "TIFF".to_string(),
-                    detail: e.to_string(),
-                })?;
-        }
-        OutputFormat::Ico => {
-            img.write_to(&mut Cursor::new(&mut output), image::ImageFormat::Ico)
-                .map_err(|e| CompressionError::EncodeFailed {
-                    format: "ICO".to_string(),
-                    detail: e.to_string(),
-                })?;
-        }
-        OutputFormat::Avif => {
-            return Err(CompressionError::UnsupportedFormat {
-                detected: "AVIF".to_string(),
-                fallback: Some("Use WebP or JPEG".to_string()),
-            });
-        }
+        OutputFormat::Tiff => tiff::encode(img, config.quality, metadata, &mut output),
+        OutputFormat::Ico => img
+            .write_to(&mut output, image::ImageFormat::Ico)
+            .map_err(|e| CompressionError::EncodeFailed {
+                format: "ICO".to_string(),
+                detail: e.to_string(),
+            }),
+        OutputFormat::Pgm
+        | OutputFormat::Ppm
+        | OutputFormat::Pam
+        | OutputFormat::Qoi
+        | OutputFormat::Tga
+        | OutputFormat::Farbfeld => return portable::encode(img, format, limit),
         _ => {
             return Err(CompressionError::UnsupportedFormat {
                 detected: format!("{:?}", format),
                 fallback: None,
             });
         }
+    };
+    if output.exceeded {
+        return Ok(None);
     }
-
-    Ok(output)
-}
-
-fn encode_png_image(
-    img: &DynamicImage,
-    cfg: &crate::config::PngConfig,
-    output: &mut Vec<u8>,
-) -> Result<()> {
-    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-
-    let compression = match cfg.compression_level {
-        0 => CompressionType::Uncompressed,
-        level => CompressionType::Level(level.min(9)),
-    };
-    let filter = match cfg.compression_level {
-        0..=1 => FilterType::NoFilter,
-        2..=3 => FilterType::Sub,
-        _ => FilterType::Adaptive,
-    };
-    // DynamicImage forwards its existing channels and depth, preserving 16-bit
-    // PNGs and avoiding an unconditional full-sized RGBA conversion.
-    img.write_with_encoder(PngEncoder::new_with_quality(output, compression, filter))
-        .map_err(|e| CompressionError::EncodeFailed {
-            format: "PNG".into(),
-            detail: e.to_string(),
-        })
+    encoded?;
+    Ok(Some(output.bytes))
 }
 
 fn encode_jpeg_image(
     img: &DynamicImage,
     cfg: &crate::config::JpegConfig,
-    output: &mut Vec<u8>,
+    output: &mut impl Write,
+    mut metadata: RasterMetadata,
 ) -> Result<()> {
+    // An APP1 segment has a 16-bit length including the length itself and
+    // the six-byte EXIF signature. PNG and WebP can carry larger payloads.
+    metadata.exif = metadata
+        .exif
+        .filter(|exif| exif.len() <= u16::MAX as usize - 8);
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(output, cfg.quality);
+    apply_encoder_metadata(&mut encoder, metadata, img.color().channel_count() <= 2);
     // encode_image reads pixels directly and also preserves grayscale encoding.
     let encoded = match img {
         DynamicImage::ImageLuma8(buffer) => encoder.encode_image(buffer),
-        DynamicImage::ImageLumaA8(buffer) => encoder.encode_image(buffer),
+        DynamicImage::ImageLumaA8(_)
+        | DynamicImage::ImageLuma16(_)
+        | DynamicImage::ImageLumaA16(_) => encoder.encode_image(&JpegGrayView(img)),
         DynamicImage::ImageRgb8(buffer) => encoder.encode_image(buffer),
-        DynamicImage::ImageRgba8(buffer) => encoder.encode_image(buffer),
+        DynamicImage::ImageRgba8(_)
+        | DynamicImage::ImageRgba16(_)
+        | DynamicImage::ImageRgba32F(_) => encoder.encode_image(&JpegRgbView(img)),
         _ => encoder.encode_image(img),
     };
     encoded.map_err(|e| CompressionError::EncodeFailed {
@@ -340,11 +480,49 @@ fn encode_jpeg_image(
     })
 }
 
-fn encode_webp_image(img: &DynamicImage, output: &mut Vec<u8>) -> Result<()> {
+// JPEG has no alpha. Composite onto white while the encoder reads each pixel,
+// without allocating an additional RGB image or exposing invisible source RGB.
+fn jpeg_pixel(img: &DynamicImage, x: u32, y: u32) -> [u8; 3] {
+    use image::GenericImageView;
+    let pixel = img.get_pixel(x, y);
+    let alpha = u32::from(pixel[3]);
+    [0, 1, 2].map(|channel| {
+        ((u32::from(pixel[channel]) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
+    })
+}
+
+struct JpegRgbView<'a>(&'a DynamicImage);
+impl image::GenericImageView for JpegRgbView<'_> {
+    type Pixel = image::Rgb<u8>;
+    fn dimensions(&self) -> (u32, u32) {
+        (self.0.width(), self.0.height())
+    }
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        image::Rgb(jpeg_pixel(self.0, x, y))
+    }
+}
+
+struct JpegGrayView<'a>(&'a DynamicImage);
+impl image::GenericImageView for JpegGrayView<'_> {
+    type Pixel = image::Luma<u8>;
+    fn dimensions(&self) -> (u32, u32) {
+        (self.0.width(), self.0.height())
+    }
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        image::Luma([jpeg_pixel(self.0, x, y)[0]])
+    }
+}
+
+fn encode_webp_image(
+    img: &DynamicImage,
+    output: &mut impl Write,
+    metadata: RasterMetadata,
+) -> Result<()> {
     // DynamicImage borrows supported 8-bit grayscale/RGB(A) buffers and the
     // encoder's compatibility hook converts 16-bit/float input only when needed.
     // The pure Rust encoder supports lossless WebP.
-    let encoder = image::codecs::webp::WebPEncoder::new_lossless(Cursor::new(output));
+    let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(output);
+    apply_encoder_metadata(&mut encoder, metadata, false);
     img.write_with_encoder(encoder)
         .map_err(|e| CompressionError::EncodeFailed {
             format: "WebP".to_string(),
@@ -352,4 +530,17 @@ fn encode_webp_image(img: &DynamicImage, output: &mut Vec<u8>) -> Result<()> {
         })?;
 
     Ok(())
+}
+
+fn apply_encoder_metadata(
+    encoder: &mut impl ImageEncoder,
+    metadata: RasterMetadata,
+    grayscale: bool,
+) {
+    if let Some(profile) = matching_icc(metadata.icc, grayscale) {
+        let _ = encoder.set_icc_profile(profile);
+    }
+    if let Some(exif) = metadata.exif {
+        let _ = encoder.set_exif_metadata(exif);
+    }
 }

@@ -36,7 +36,9 @@ pub enum CompressionError {
     #[error("I/O error: {detail}")]
     IoError { detail: String },
 
-    #[error("Memory limit exceeded: file too large for in-memory processing")]
+    #[error(
+        "Memory limit exceeded: processing requires more working memory than allowed or available"
+    )]
     MemoryLimitExceeded,
 
     #[error("Invalid input: {reason}")]
@@ -79,6 +81,35 @@ impl CompressionError {
             CompressionError::PartialResult { .. } => "W_PARTIAL_RESULT",
         }
     }
+
+    /// Suggested user action, separate from diagnostics and automatic-retry status.
+    pub fn recovery_hint(&self) -> Option<&'static str> {
+        match self {
+            Self::MemoryLimitExceeded => Some(
+                "Use a smaller source image or lower output dimensions. Decoding may still require the full source image; process large files one at a time.",
+            ),
+            Self::FfmpegUnavailable => Some(
+                "Initialize the FFmpeg bridge for audio, video, AVIF or HEIC. Gzip and ZIP work without it.",
+            ),
+            Self::FfmpegFailed { .. } => Some(
+                "Check the input streams and the codecs and containers available in your FFmpeg build. Remove incompatible overrides or choose another format.",
+            ),
+            Self::DecodeFailed { .. } => Some(
+                "Check that the original opens and is complete. Choose gzip or ZIP to compress its bytes without decoding it.",
+            ),
+            Self::EncodeFailed { .. } => Some(
+                "Check that the output supports the source dimensions, sample depth and transparency. Try another format or a smaller resize.",
+            ),
+            Self::InvalidConfig { field, .. } if field == "input" => Some(
+                "Choose a supported input within the stated limits; changing output settings does not reduce the input file size.",
+            ),
+            Self::InvalidConfig { .. } => Some(
+                "Correct the named setting and run file-aware validation before retrying.",
+            ),
+            Self::StorageFull { .. } => Some("Free storage space before retrying the operation."),
+            _ => None,
+        }
+    }
 }
 
 impl From<CompressionError> for JsValue {
@@ -87,6 +118,9 @@ impl From<CompressionError> for JsValue {
         let _ = js_sys::Reflect::set(&obj, &"code".into(), &err.error_code().into());
         let _ = js_sys::Reflect::set(&obj, &"message".into(), &err.to_string().into());
         let _ = js_sys::Reflect::set(&obj, &"recoverable".into(), &err.is_recoverable().into());
+        if let Some(hint) = err.recovery_hint() {
+            let _ = js_sys::Reflect::set(&obj, &"hint".into(), &hint.into());
+        }
         if let CompressionError::InvalidConfig { field, .. } = &err {
             let _ = js_sys::Reflect::set(&obj, &"field".into(), &field.as_str().into());
         }

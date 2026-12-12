@@ -40,15 +40,28 @@ pub struct CompressionResult {
     data: Vec<u8>,
     stats: CompressionStats,
     unchanged: bool,
+    warnings: Vec<String>,
+}
+
+impl CompressionResult {
+    pub fn data(&self) -> Vec<u8> {
+        self.data.clone()
+    }
 }
 
 #[wasm_bindgen]
 impl CompressionResult {
-    pub(crate) fn new(data: Vec<u8>, stats: CompressionStats, unchanged: bool) -> Self {
+    pub(crate) fn new(
+        data: Vec<u8>,
+        stats: CompressionStats,
+        unchanged: bool,
+        warnings: Vec<String>,
+    ) -> Self {
         Self {
             data,
             stats,
             unchanged,
+            warnings,
         }
     }
 
@@ -58,9 +71,16 @@ impl CompressionResult {
         self.unchanged
     }
 
+    /// Preflight caveats and retained-original notices for this operation.
     #[wasm_bindgen(getter)]
-    pub fn data(&self) -> Vec<u8> {
-        self.data.clone()
+    pub fn warnings(&self) -> Vec<String> {
+        self.warnings.clone()
+    }
+
+    /// Copy directly into the JS array without first cloning the WASM buffer.
+    #[wasm_bindgen(getter = data)]
+    pub fn data_js(&self) -> js_sys::Uint8Array {
+        js_sys::Uint8Array::from(self.data.as_slice())
     }
 
     /// Consume the result and transfer its buffer without a second Rust allocation.

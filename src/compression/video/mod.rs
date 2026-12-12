@@ -3,7 +3,7 @@ mod ffmpeg;
 pub use ffmpeg::*;
 
 use crate::compression::audio::is_ffmpeg_available;
-use crate::config::CompressionConfig;
+use crate::config::{CompressionConfig, OutputFormat};
 use crate::detection::FileAnalysis;
 use crate::error::{CompressionError, Result};
 
@@ -15,6 +15,12 @@ pub async fn compress_video(
     if config.output_format.is_some_and(|format| format.is_audio()) {
         return crate::compression::audio::compress_audio(data, analysis, config).await;
     }
+    if config.output_format.is_some_and(|format| format.is_image()) {
+        return Ok(super::image::encode_candidate(data, analysis, config)
+            .await?
+            .filter(|v| v.len() <= data.len())
+            .unwrap_or_else(|| data.to_vec()));
+    }
     if !is_ffmpeg_available() {
         return Err(CompressionError::FfmpegUnavailable);
     }
@@ -24,7 +30,9 @@ pub async fn compress_video(
 
     let args = build_video_args(analysis, config, ffmpeg_cfg)?;
 
-    crate::compression::audio::execute_ffmpeg(data, &args).await
+    Ok(super::audio::encode_media(data, &args)
+        .await?
+        .unwrap_or_else(|| data.to_vec()))
 }
 
 pub(crate) fn build_video_args(
@@ -34,18 +42,12 @@ pub(crate) fn build_video_args(
 ) -> Result<Vec<String>> {
     let mut args = Vec::with_capacity(48 + ffmpeg_cfg.extra_flags.len());
 
-    // A full remux should retain its container unless the caller requests another.
-    let copy_output = (ffmpeg_cfg.video_codec.as_deref() == Some("copy")
-        && ffmpeg_cfg.audio_codec.as_deref() == Some("copy"))
-    .then(|| crate::config::OutputFormat::from_file_format(analysis.format))
-    .flatten();
-    let output = config.output_format.or(copy_output).unwrap_or(
-        if analysis.format == crate::detection::FileFormat::Webm {
-            crate::config::OutputFormat::Webm
-        } else {
-            crate::config::OutputFormat::Mp4
-        },
-    );
+    let output = super::media_output(
+        analysis,
+        config.output_format,
+        ffmpeg_cfg.video_codec.as_deref() == Some("copy")
+            && ffmpeg_cfg.audio_codec.as_deref() == Some("copy"),
+    )?;
 
     if !output.is_video() {
         return Err(CompressionError::InvalidConfig {
@@ -54,11 +56,12 @@ pub(crate) fn build_video_args(
         });
     }
     let (default_video, default_audio) = match output {
-        crate::config::OutputFormat::Webm => ("libvpx-vp9", "libopus"),
-        crate::config::OutputFormat::Avi => ("mpeg4", "libmp3lame"),
-        crate::config::OutputFormat::Wmv => ("wmv2", "wmav2"),
-        crate::config::OutputFormat::Flv => ("flv", "libmp3lame"),
-        crate::config::OutputFormat::Mpeg => ("mpeg2video", "mp2"),
+        OutputFormat::Webm => ("libvpx-vp9", "libopus"),
+        OutputFormat::Ogv => ("libtheora", "libvorbis"),
+        OutputFormat::Avi => ("mpeg4", "libmp3lame"),
+        OutputFormat::Wmv => ("wmv2", "wmav2"),
+        OutputFormat::Flv => ("flv", "libmp3lame"),
+        OutputFormat::Mpeg => ("mpeg2video", "mp2"),
         _ => ("libx264", "aac"),
     };
     let codec = ffmpeg_cfg.video_codec.as_deref().unwrap_or(default_video);
@@ -93,7 +96,7 @@ pub(crate) fn build_video_args(
     if ffmpeg_cfg.crf.is_some()
         && matches!(
             codec,
-            "copy" | "mpeg4" | "wmv2" | "flv" | "flv1" | "mpeg1video" | "mpeg2video"
+            "copy" | "mpeg4" | "wmv2" | "flv" | "flv1" | "mpeg1video" | "mpeg2video" | "libtheora"
         )
     {
         return Err(CompressionError::InvalidConfig {
@@ -103,17 +106,17 @@ pub(crate) fn build_video_args(
     }
     args.extend([
         "-map".into(),
-        "0:V:0?".into(),
+        "0:V?".into(),
         "-map".into(),
-        "0:a:0?".into(),
+        "0:a?".into(),
         "-c:v".into(),
         codec.into(),
     ]);
 
     if !stream_copy {
-        // Pixel format for compatibility
-        args.push("-pix_fmt".to_string());
-        args.push("yuv420p".to_string());
+        // Let the selected encoder negotiate the source's precision/chroma.
+        // Forcing 8-bit 4:2:0 here discarded high-depth and HDR detail. Callers
+        // prioritizing legacy playback may explicitly request -pix_fmt yuv420p.
 
         if let Some(crf) = ffmpeg_cfg.crf {
             args.push("-crf".to_string());
@@ -125,6 +128,8 @@ pub(crate) fn build_video_args(
             let crf = quality_to_crf(config.quality);
             args.push("-crf".to_string());
             args.push(crf.to_string());
+        } else if codec == "libtheora" {
+            args.extend(["-q:v".into(), (config.quality / 10).to_string()]);
         } else {
             args.extend([
                 "-q:v".into(),
@@ -147,9 +152,10 @@ pub(crate) fn build_video_args(
         // Speed controls depend on the selected encoder.
         if is_vp9 {
             args.push("-deadline".to_string());
-            args.push("realtime".to_string());
+            args.push("good".to_string());
             args.push("-cpu-used".to_string());
-            args.push("5".to_string());
+            args.push("4".to_string());
+            args.extend(["-row-mt".into(), "1".into()]);
         } else if is_av1 {
             args.extend(["-cpu-used".into(), "6".into()]);
         } else if is_x26x {
@@ -161,20 +167,21 @@ pub(crate) fn build_video_args(
     }
 
     let audio_codec = ffmpeg_cfg.audio_codec.as_deref().unwrap_or(default_audio);
+    crate::compression::audio::validate_audio_precision(analysis, ffmpeg_cfg, audio_codec)?;
     args.extend(["-c:a".into(), audio_codec.into()]);
 
-    // Lossless/PCM encoders and stream copy do not use a target bitrate.
-    if !matches!(audio_codec, "copy" | "flac") && !audio_codec.starts_with("pcm_") {
-        args.extend([
-            "-b:a".into(),
-            ffmpeg_cfg.audio_bitrate.as_deref().unwrap_or("64k").into(),
-        ]);
-    }
+    crate::compression::audio::append_audio_encoding_args(
+        &mut args,
+        analysis,
+        config,
+        ffmpeg_cfg,
+        audio_codec,
+    );
 
     let mut filters = Vec::new();
     if let Some(crop) = &config.crop {
         filters.push(format!(
-            "crop={}:{}:{}:{}",
+            "crop={}:{}:{}:{}:exact=1",
             crop.width, crop.height, crop.x, crop.y
         ));
     }
@@ -187,7 +194,9 @@ pub(crate) fn build_video_args(
                     resize.mode,
                     crate::config::ResizeMode::Fill | crate::config::ResizeMode::Cover
                 ) {
-                    format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
+                    format!(
+                        "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}:exact=1"
+                    )
                 } else {
                     format!(
                         "scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2"
@@ -232,14 +241,15 @@ pub(crate) fn build_video_args(
     args.push(output_ext.to_string());
 
     // Move the MP4/MOV index ahead of media data for progressive playback.
-    if output_ext == "mp4" || output_ext == "mov" {
+    if matches!(
+        output,
+        OutputFormat::Mp4 | OutputFormat::Mov | OutputFormat::ThreeGp
+    ) {
         args.push("-movflags".to_string());
         args.push("+faststart".to_string());
     }
 
-    for flag in &ffmpeg_cfg.extra_flags {
-        args.push(flag.clone());
-    }
+    args.extend_from_slice(&ffmpeg_cfg.extra_flags);
 
     Ok(args)
 }
@@ -251,8 +261,8 @@ fn quality_to_crf(quality: u8) -> u8 {
         0..=20 => 38,
         21..=40 => 34,
         41..=60 => 30,
-        61..=80 => 26,
-        81..=95 => 23,
-        _ => 20,
+        61..=80 => 23,
+        81..=95 => 20,
+        _ => 16,
     }
 }

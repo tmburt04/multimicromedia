@@ -1,10 +1,15 @@
+mod input;
+
+pub use input::CompressionInput;
+pub(crate) use input::{analyze_array, detect_array, input_size, validate_size};
+
 use crate::error::{CompressionError, Result};
 use crc32fast::Hasher;
 use std::collections::HashSet;
 
-pub const DEFAULT_CHUNK_SIZE: usize = crate::config::DEFAULT_CHUNK_SIZE_MB as usize * 1024 * 1024; // 64MB
-pub const MIN_CHUNK_SIZE: usize = 1024 * 1024; // 1MB
-pub const MAX_CHUNK_SIZE: usize = 256 * 1024 * 1024; // 256MB
+pub const DEFAULT_CHUNK_SIZE: usize = crate::config::DEFAULT_CHUNK_SIZE_MB as usize * 1024 * 1024;
+pub const MIN_CHUNK_SIZE: usize = 1024 * 1024;
+pub const MAX_CHUNK_SIZE: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ChunkHandle {

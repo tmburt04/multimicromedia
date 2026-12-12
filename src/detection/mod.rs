@@ -4,6 +4,9 @@ pub use mime::*;
 
 use serde::{Deserialize, Serialize};
 
+// Limit work on malformed containers with millions of empty metadata records.
+pub(crate) const MAX_HEADER_ENTRIES: usize = 16_384;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FileFormat {
@@ -18,6 +21,13 @@ pub enum FileFormat {
     Ico,
     Svg,
     Heic,
+    Pbm,
+    Pgm,
+    Ppm,
+    Pam,
+    Qoi,
+    Tga,
+    Farbfeld,
     // Audio
     Mp3,
     Wav,
@@ -29,6 +39,14 @@ pub enum FileFormat {
     Aiff,
     Amr,
     Wma,
+    M4a,
+    Mp2,
+    Eac3,
+    Au,
+    Caf,
+    WavPack,
+    Ape,
+    Tta,
     // Video
     Mp4,
     Webm,
@@ -38,51 +56,131 @@ pub enum FileFormat {
     Wmv,
     Flv,
     Mpeg,
-    // Unknown
+    MpegTs,
+    Ogv,
+    #[serde(rename = "3gp")]
+    ThreeGp,
+    Ivf,
+    // Lossless file compression
+    Gzip,
+    Pdf,
+    Zip,
+    Tar,
+    Bzip2,
+    Xz,
+    Zstd,
+    SevenZip,
+    Rar,
     Unknown,
 }
 
 impl FileFormat {
     pub fn detect(data: &[u8]) -> Self {
+        Self::detect_parts(data, data)
+    }
+
+    /// Most signatures fit in a short prefix. An inconclusive variable-length
+    /// header must be rechecked with the full file, not guessed from a filename.
+    pub(crate) fn detect_preview(prefix: &[u8], suffix: &[u8]) -> Option<Self> {
+        if prefix.starts_with(b"OggS") {
+            let probe = probe_ogg(prefix);
+            return (!probe.incomplete).then_some(probe.format);
+        }
+        let format = Self::detect_parts(prefix, suffix);
+        let incomplete = match format {
+            Self::Mkv => ebml_doctype(prefix).is_none(),
+            Self::Wmv | Self::Wma => prefix.get(16..24).is_some_and(|size| {
+                u64::from_le_bytes(size.try_into().expect("eight-byte ASF size"))
+                    > prefix.len() as u64
+            }),
+            Self::Mov => prefix.get(4..8) != Some(b"ftyp"),
+            Self::Unknown => {
+                probe_svg(prefix).is_none()
+                    || prefix.starts_with(b"ID3")
+                    || matches!(
+                        prefix.get(4..8),
+                        Some(b"free" | b"skip" | b"wide" | b"mdat" | b"moov" | b"ftyp")
+                    )
+            }
+            _ => false,
+        };
+        (!incomplete).then_some(format)
+    }
+
+    fn detect_parts(data: &[u8], suffix: &[u8]) -> Self {
         if data.len() < 2 {
             return Self::Unknown;
         }
 
-        // PNG: 89 50 4E 47 0D 0A 1A 0A
-        if data.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        if data.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Self::Png;
         }
 
-        // JPEG: FF D8 FF
-        if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
-            return Self::Jpeg;
+        match data {
+            [0xff, 0xd8, 0xff, ..] => return Self::Jpeg,
+            [0, 0, 1, 0, ..] => return Self::Ico,
+            [0x1f, 0x8b, 8, ..] => return Self::Gzip,
+            [0x28, 0xb5, 0x2f, 0xfd, ..] => return Self::Zstd,
+            [b'P', b'K', 3, 4, ..] | [b'P', b'K', 5, 6, ..] | [b'P', b'K', 7, 8, ..] => {
+                return Self::Zip
+            }
+            [b'B', b'Z', b'h', b'1'..=b'9', ..] => return Self::Bzip2,
+            [b'P', kind @ b'1'..=b'7', space, ..] if space.is_ascii_whitespace() => {
+                return match kind {
+                    b'1' | b'4' => Self::Pbm,
+                    b'2' | b'5' => Self::Pgm,
+                    b'3' | b'6' => Self::Ppm,
+                    _ => Self::Pam,
+                };
+            }
+            _ => {}
         }
-
-        // WebP: RIFF....WEBP
-        if data.starts_with(b"RIFF") && data.len() >= 12 && &data[8..12] == b"WEBP" {
-            return Self::Webp;
+        match data.get(..4) {
+            Some(b"RIFF" | b"RF64" | b"BW64") => match data.get(8..12) {
+                Some(b"WEBP") => return Self::Webp,
+                Some(b"WAVE") => return Self::Wav,
+                Some(b"AVI ") => return Self::Avi,
+                _ => {}
+            },
+            Some(b"II*\0" | b"MM\0*" | b"II+\0" | b"MM\0+") => return Self::Tiff,
+            Some(b"qoif") => return Self::Qoi,
+            Some(b".snd") => return Self::Au,
+            Some(b"caff") if data.get(4..6) == Some(b"\0\x01") => return Self::Caf,
+            Some(b"DKIF") if data.get(4..8) == Some(b"\0\0\x20\0") => return Self::Ivf,
+            Some(b"OggS") => return probe_ogg(data).format,
+            _ => {}
         }
-
-        // GIF: GIF87a or GIF89a
         if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
             return Self::Gif;
         }
-
-        // BMP: BM
-        if data.starts_with(b"BM") {
+        if data.starts_with(b"BM")
+            && data.get(14..18).is_some_and(|dib| {
+                matches!(dib, [12 | 16 | 40 | 52 | 56 | 64 | 108 | 124, 0, 0, 0])
+            })
+        {
             return Self::Bmp;
         }
-
-        // TIFF: II (little-endian) or MM (big-endian)
-        if (data.starts_with(&[0x49, 0x49, 0x2A, 0x00]))
-            || (data.starts_with(&[0x4D, 0x4D, 0x00, 0x2A]))
-        {
-            return Self::Tiff;
+        if data.starts_with(b"farbfeld") {
+            return Self::Farbfeld;
         }
-
-        // ICO: 00 00 01 00
-        if data.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
-            return Self::Ico;
+        // Earlier Targa versions have no reliable magic. Do not guess from dimensions.
+        if data.len() >= 44 && suffix.ends_with(b"TRUEVISION-XFILE.\0") {
+            return Self::Tga;
+        }
+        if data.starts_with(b"%PDF-") {
+            return Self::Pdf;
+        }
+        if data.starts_with(b"\xfd7zXZ\0") {
+            return Self::Xz;
+        }
+        if data.starts_with(b"7z\xbc\xaf\x27\x1c") {
+            return Self::SevenZip;
+        }
+        if data.starts_with(b"Rar!\x1a\x07") {
+            return Self::Rar;
+        }
+        if data.get(257..262) == Some(b"ustar") {
+            return Self::Tar;
         }
 
         // Check both the major and compatible brands; mif1 alone is not AVIF.
@@ -91,81 +189,33 @@ impl FileFormat {
         }
 
         // SVG root following an optional XML prolog
-        if is_likely_svg(data) {
+        if probe_svg(data) == Some(true) {
             return Self::Svg;
         }
 
-        // AAC: ADTS sync word or ADIF
-        // Must check BEFORE MP3 since ADTS 0xFFF matches less-strict MP3 pattern
-        // ADTS: 0xFF 0xF0-0xF9 (sync word 0xFFF, layer=0)
-        if data.starts_with(b"ADIF") || (data[0] == 0xFF && (data[1] & 0xF6) == 0xF0) {
-            return Self::Aac;
+        if let Some(format) = detect_audio(data) {
+            return format;
         }
 
-        // MP3: ID3 tag or sync word
-        // Sync: 0xFF followed by 0xE0+ with layer bits != 00
-        if data.starts_with(b"ID3")
-            || (data[0] == 0xFF && (data[1] & 0xE0) == 0xE0 && (data[1] & 0x06) != 0x00)
-        {
-            return Self::Mp3;
-        }
-
-        // WAV: RIFF....WAVE
-        if data.starts_with(b"RIFF") && data.len() >= 12 && &data[8..12] == b"WAVE" {
-            return Self::Wav;
-        }
-
-        // FLAC: fLaC
-        if data.starts_with(b"fLaC") {
-            return Self::Flac;
-        }
-
-        // OGG: OggS
-        if data.starts_with(b"OggS") {
-            // Could be Vorbis or Opus - check further
-            if let Some(&segments) = data.get(26) {
-                let packet_start = 27 + usize::from(segments);
-                if segments > 0
-                    && data.get(5).is_some_and(|flags| flags & 1 == 0)
-                    && data.get(27).is_some_and(|length| *length >= 8)
-                    && data.get(packet_start..packet_start + 8) == Some(b"OpusHead")
-                {
-                    return Self::Opus;
-                }
-            }
-            return Self::Ogg;
-        }
-
-        // WebM: EBML header with webm doctype
         if data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
             if ebml_doctype(data) == Some(b"webm") {
                 return Self::Webm;
             }
-            // Default to MKV for EBML without webm doctype
             return Self::Mkv;
         }
 
-        // AVI: RIFF....AVI
-        if data.starts_with(b"RIFF") && data.len() >= 12 && &data[8..12] == b"AVI " {
-            return Self::Avi;
-        }
-
-        // AIFF/AIFC: FORM container
-        if data.starts_with(b"FORM")
-            && data.len() >= 12
-            && matches!(&data[8..12], b"AIFF" | b"AIFC")
+        // TS, Blu-ray M2TS and Reed-Solomon protected transport streams.
+        if [(0, 188), (4, 192), (0, 204)]
+            .iter()
+            .any(|(start, stride)| {
+                (0..4).all(|i| {
+                    let offset = start + stride * i;
+                    data.get(offset..offset + 4)
+                        .is_some_and(|h| h[0] == 0x47 && h[3] & 0x30 != 0)
+                })
+            })
         {
-            return Self::Aiff;
-        }
-
-        // AC3: Dolby Digital sync word 0x0B77
-        if data.starts_with(&[0x0B, 0x77]) {
-            return Self::Ac3;
-        }
-
-        // AMR: #!AMR
-        if data.starts_with(b"#!AMR") {
-            return Self::Amr;
+            return Self::MpegTs;
         }
 
         // ASF/WMV/WMA: ASF header GUID
@@ -179,7 +229,7 @@ impl FileFormat {
         }
 
         // FLV: FLV + version
-        if data.starts_with(b"FLV") && data.len() >= 4 {
+        if data.starts_with(b"FLV\x01") {
             return Self::Flv;
         }
 
@@ -191,213 +241,149 @@ impl FileFormat {
         Self::Unknown
     }
 
-    pub fn from_extension(ext: &str) -> Self {
-        match ext
-            .trim()
-            .trim_start_matches('.')
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "png" => Self::Png,
-            "jpg" | "jpeg" | "jpe" | "jfif" => Self::Jpeg,
-            "webp" => Self::Webp,
-            "avif" => Self::Avif,
-            "gif" => Self::Gif,
-            "bmp" | "dib" => Self::Bmp,
-            "tif" | "tiff" => Self::Tiff,
-            "ico" => Self::Ico,
-            "svg" | "svgz" => Self::Svg,
-            "heic" | "heif" => Self::Heic,
-            "mp3" => Self::Mp3,
-            "wav" | "wave" => Self::Wav,
-            "flac" => Self::Flac,
-            "ogg" | "oga" => Self::Ogg,
-            "aac" | "m4a" => Self::Aac,
-            "opus" => Self::Opus,
-            "ac3" => Self::Ac3,
-            "aif" | "aiff" | "aifc" => Self::Aiff,
-            "amr" => Self::Amr,
-            "wma" => Self::Wma,
-            "mp4" | "m4v" => Self::Mp4,
-            "webm" => Self::Webm,
-            "mov" | "qt" => Self::Mov,
-            "avi" => Self::Avi,
-            "mkv" => Self::Mkv,
-            "wmv" | "asf" => Self::Wmv,
-            "flv" | "f4v" => Self::Flv,
-            "mpg" | "mpeg" | "mpe" | "m2v" | "mpv" => Self::Mpeg,
-            _ => Self::Unknown,
-        }
-    }
-
-    pub fn from_mime(mime: &str) -> Self {
-        match mime
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "image/png" => Self::Png,
-            "image/jpeg" | "image/jpg" => Self::Jpeg,
-            "image/webp" => Self::Webp,
-            "image/avif" => Self::Avif,
-            "image/gif" => Self::Gif,
-            "image/bmp" | "image/x-bmp" => Self::Bmp,
-            "image/tiff" => Self::Tiff,
-            "image/x-icon" | "image/vnd.microsoft.icon" => Self::Ico,
-            "image/svg+xml" => Self::Svg,
-            "image/heic" | "image/heif" => Self::Heic,
-            "audio/mpeg" | "audio/mp3" => Self::Mp3,
-            "audio/wav" | "audio/wave" | "audio/x-wav" => Self::Wav,
-            "audio/flac" | "audio/x-flac" => Self::Flac,
-            "audio/ogg" | "audio/vorbis" => Self::Ogg,
-            "audio/aac" | "audio/x-aac" | "audio/mp4" => Self::Aac,
-            "audio/opus" => Self::Opus,
-            "audio/ac3" | "audio/vnd.dolby.dd-raw" => Self::Ac3,
-            "audio/aiff" | "audio/x-aiff" => Self::Aiff,
-            "audio/amr" => Self::Amr,
-            "audio/x-ms-wma" => Self::Wma,
-            "video/mp4" => Self::Mp4,
-            "video/webm" => Self::Webm,
-            "video/quicktime" => Self::Mov,
-            "video/x-msvideo" | "video/avi" => Self::Avi,
-            "video/x-matroska" => Self::Mkv,
-            "video/x-ms-wmv" | "video/x-ms-asf" => Self::Wmv,
-            "video/x-flv" => Self::Flv,
-            "video/mpeg" => Self::Mpeg,
-            _ => Self::Unknown,
-        }
-    }
-
-    pub fn extension(&self) -> &'static str {
-        match self {
-            Self::Png => "png",
-            Self::Jpeg => "jpg",
-            Self::Webp => "webp",
-            Self::Avif => "avif",
-            Self::Gif => "gif",
-            Self::Bmp => "bmp",
-            Self::Tiff => "tiff",
-            Self::Ico => "ico",
-            Self::Svg => "svg",
-            Self::Heic => "heic",
-            Self::Mp3 => "mp3",
-            Self::Wav => "wav",
-            Self::Flac => "flac",
-            Self::Ogg => "ogg",
-            Self::Aac => "aac",
-            Self::Opus => "opus",
-            Self::Ac3 => "ac3",
-            Self::Aiff => "aiff",
-            Self::Amr => "amr",
-            Self::Wma => "wma",
-            Self::Mp4 => "mp4",
-            Self::Webm => "webm",
-            Self::Mov => "mov",
-            Self::Avi => "avi",
-            Self::Mkv => "mkv",
-            Self::Wmv => "wmv",
-            Self::Flv => "flv",
-            Self::Mpeg => "mpg",
-            Self::Unknown => "bin",
-        }
-    }
-
-    pub fn mime_type(&self) -> &'static str {
-        match self {
-            Self::Png => "image/png",
-            Self::Jpeg => "image/jpeg",
-            Self::Webp => "image/webp",
-            Self::Avif => "image/avif",
-            Self::Gif => "image/gif",
-            Self::Bmp => "image/bmp",
-            Self::Tiff => "image/tiff",
-            Self::Ico => "image/x-icon",
-            Self::Svg => "image/svg+xml",
-            Self::Heic => "image/heic",
-            Self::Mp3 => "audio/mpeg",
-            Self::Wav => "audio/wav",
-            Self::Flac => "audio/flac",
-            Self::Ogg => "audio/ogg",
-            Self::Aac => "audio/aac",
-            Self::Opus => "audio/opus",
-            Self::Ac3 => "audio/ac3",
-            Self::Aiff => "audio/aiff",
-            Self::Amr => "audio/amr",
-            Self::Wma => "audio/x-ms-wma",
-            Self::Mp4 => "video/mp4",
-            Self::Webm => "video/webm",
-            Self::Mov => "video/quicktime",
-            Self::Avi => "video/x-msvideo",
-            Self::Mkv => "video/x-matroska",
-            Self::Wmv => "video/x-ms-wmv",
-            Self::Flv => "video/x-flv",
-            Self::Mpeg => "video/mpeg",
-            Self::Unknown => "application/octet-stream",
-        }
-    }
-
-    pub fn is_image(&self) -> bool {
-        matches!(
-            self,
-            Self::Png
-                | Self::Jpeg
-                | Self::Webp
-                | Self::Avif
-                | Self::Gif
-                | Self::Bmp
-                | Self::Tiff
-                | Self::Ico
-                | Self::Svg
-                | Self::Heic
-        )
-    }
-
-    pub fn is_audio(&self) -> bool {
-        matches!(
-            self,
-            Self::Mp3
-                | Self::Wav
-                | Self::Flac
-                | Self::Ogg
-                | Self::Aac
-                | Self::Opus
-                | Self::Ac3
-                | Self::Aiff
-                | Self::Amr
-                | Self::Wma
-        )
-    }
-
-    pub fn is_video(&self) -> bool {
-        matches!(
-            self,
-            Self::Mp4
-                | Self::Webm
-                | Self::Mov
-                | Self::Avi
-                | Self::Mkv
-                | Self::Wmv
-                | Self::Flv
-                | Self::Mpeg
-        )
-    }
-
     pub fn requires_ffmpeg(&self) -> bool {
         self.is_audio() || self.is_video() || matches!(self, Self::Avif | Self::Heic)
     }
 
     /// Legacy format-level hint; inspect FileAnalysis for detected animation.
     pub fn is_animated(&self) -> bool {
-        matches!(self, Self::Gif | Self::Webp | Self::Avif)
+        matches!(
+            self,
+            Self::Gif | Self::Webp | Self::Png | Self::Avif | Self::Heic
+        )
     }
+}
+
+/// Skip a single well-formed ID3v2 tag, including a v2.4 footer if present.
+pub(crate) fn audio_payload(data: &[u8]) -> &[u8] {
+    if !data.starts_with(b"ID3") || data.len() < 10 || !(2..=4).contains(&data[3]) {
+        return data;
+    }
+    let size = &data[6..10];
+    if size.iter().any(|v| v & 0x80 != 0) {
+        return data;
+    }
+    let length = size.iter().fold(0usize, |n, v| (n << 7) | usize::from(*v));
+    let footer = usize::from(data[3] == 4 && data[5] & 0x10 != 0) * 10;
+    data.get(10 + length + footer..).unwrap_or(data)
+}
+
+fn detect_audio(data: &[u8]) -> Option<FileFormat> {
+    use FileFormat::*;
+    let data = audio_payload(data);
+    match data.get(..4)? {
+        b"fLaC" => return Some(Flac),
+        b"wvpk" => return Some(WavPack),
+        b"MAC "
+            if data.len() >= 6
+                && (3000..=5000).contains(&u16::from_le_bytes([data[4], data[5]])) =>
+        {
+            return Some(Ape)
+        }
+        b"TTA1" => return Some(Tta),
+        b"ADIF" => return Some(Aac),
+        b"FORM" if matches!(data.get(8..12), Some(b"AIFF" | b"AIFC")) => return Some(Aiff),
+        _ => {}
+    }
+    if data.starts_with(b"#!AMR") {
+        return Some(Amr);
+    }
+    if data.starts_with(b"\x0b\x77") && data.len() >= 7 {
+        return match data[5] >> 3 {
+            0..=10 => Some(Ac3),
+            11..=16 => Some(Eac3),
+            _ => None,
+        };
+    }
+    if data[0] != 0xff || data[1] & 0xe0 != 0xe0 {
+        return None;
+    }
+    // Distinguish ADTS from MPEG audio; reserved fields also occur in binary data.
+    if data[1] & 0xf6 == 0xf0 && data.len() >= 7 && (data[2] >> 2) & 15 <= 12 {
+        return Some(Aac);
+    }
+    if data[1] & 0x18 == 8 || data[2] & 0xf0 == 0xf0 || data[2] & 0x0c == 0x0c {
+        return None;
+    }
+    match data[1] & 6 {
+        2 => Some(Mp3),
+        4 => Some(Mp2),
+        _ => None,
+    }
+}
+
+pub(crate) struct OggProbe<'a> {
+    format: FileFormat,
+    incomplete: bool,
+    pub(crate) audio_header: Option<&'a [u8]>,
+}
+
+// A Skeleton index or other stream can precede the wanted codec. Use the same
+// beginning-of-stream pages for signature detection and audio metadata.
+pub(crate) fn probe_ogg(mut data: &[u8]) -> OggProbe<'_> {
+    let mut probe = OggProbe {
+        format: FileFormat::Ogg,
+        incomplete: false,
+        audio_header: None,
+    };
+    for _ in 0..64 {
+        if data.len() < 27 {
+            probe.incomplete = true;
+            break;
+        }
+        if !data.starts_with(b"OggS\0") || data[5] & 3 != 2 {
+            break;
+        }
+        let start = 27 + usize::from(data[26]);
+        let Some(lacing) = data.get(27..start) else {
+            probe.incomplete = true;
+            break;
+        };
+        let length: usize = lacing.iter().map(|n| usize::from(*n)).sum();
+        let Some(payload) = data.get(start..start + length) else {
+            probe.incomplete = true;
+            break;
+        };
+        // Every field we read fits in the first lacing segment. Never use
+        // bytes belonging to the next packet or the following page.
+        let header = &payload[..usize::from(lacing.first().copied().unwrap_or(0))];
+        if header.starts_with(b"\x80theora")
+            || header.starts_with(b"\x01video")
+            || header.starts_with(b"BBCD")
+        {
+            probe.format = FileFormat::Ogv;
+            break;
+        }
+        if header.starts_with(b"OpusHead") && probe.format != FileFormat::Opus {
+            probe.format = FileFormat::Opus;
+            probe.audio_header = Some(header);
+        } else if header.starts_with(b"\x01vorbis") && probe.audio_header.is_none() {
+            probe.audio_header = Some(header);
+        }
+        data = &data[start + length..];
+    }
+    probe
 }
 
 /// Iterate only the declared FileTypeBox, excluding the minor-version field.
 pub(crate) fn isobmff_brands(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     let payload = (|| {
+        let mut data = data;
+        // Padding and a media-data box may precede ftyp. Walk box boundaries,
+        // rather than searching arbitrary compressed bytes for a brand string.
+        for _ in 0..32 {
+            if data.get(4..8)? == b"ftyp" {
+                break;
+            }
+            if !matches!(
+                data.get(4..8)?,
+                b"free" | b"skip" | b"wide" | b"mdat" | b"moov"
+            ) {
+                return None;
+            }
+            let length = isobmff_box_length(data)?;
+            data = data.get(length..)?;
+        }
         if data.get(4..8)? != b"ftyp" {
             return None;
         }
@@ -410,7 +396,7 @@ pub(crate) fn isobmff_brands(data: &[u8]) -> impl Iterator<Item = &[u8]> {
             ),
             size => (8, size as usize),
         };
-        if end < header + 8 || end > data.len() {
+        if end < header + 8 || end > data.len() || end - header > MAX_HEADER_ENTRIES * 4 {
             return None;
         }
         data.get(header..end)
@@ -422,12 +408,25 @@ pub(crate) fn isobmff_brands(data: &[u8]) -> impl Iterator<Item = &[u8]> {
         .chain(payload.get(8..).unwrap_or_default().chunks_exact(4))
 }
 
+fn isobmff_box_length(data: &[u8]) -> Option<usize> {
+    let size = u32::from_be_bytes(data.get(..4)?.try_into().ok()?);
+    let (length, minimum) = match size {
+        0 => (data.len(), 8),
+        1 => (
+            usize::try_from(u64::from_be_bytes(data.get(8..16)?.try_into().ok()?)).ok()?,
+            16,
+        ),
+        size => (size as usize, 8),
+    };
+    (length >= minimum && length <= data.len()).then_some(length)
+}
+
 fn detect_isobmff(data: &[u8]) -> Option<FileFormat> {
     let mut fallback = None;
     for brand in isobmff_brands(data) {
         match brand {
             b"avif" | b"avis" => return Some(FileFormat::Avif),
-            b"heic" | b"heix" | b"hevc" | b"hevx" => fallback = Some(FileFormat::Heic),
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heif" => fallback = Some(FileFormat::Heic),
             b"mif1" | b"msf1" => {
                 fallback.get_or_insert(FileFormat::Heic);
             }
@@ -435,7 +434,10 @@ fn detect_isobmff(data: &[u8]) -> Option<FileFormat> {
                 fallback = Some(FileFormat::Mov);
             }
             b"M4A " | b"M4B " if fallback.is_none() || fallback == Some(FileFormat::Mp4) => {
-                fallback = Some(FileFormat::Aac);
+                fallback = Some(FileFormat::M4a);
+            }
+            brand if brand.starts_with(b"3gp") && fallback.is_none() => {
+                fallback = Some(FileFormat::ThreeGp);
             }
             b"isom" | b"mp41" | b"mp42" | b"M4V " | b"mp71" | b"avc1" | b"iso2" | b"iso3"
             | b"iso4" | b"iso5" | b"iso6" | b"iso7" | b"iso8" | b"iso9" => {
@@ -444,7 +446,22 @@ fn detect_isobmff(data: &[u8]) -> Option<FileFormat> {
             _ => {}
         }
     }
-    fallback
+    // Legacy QuickTime files can omit ftyp entirely.
+    fallback.or_else(|| {
+        let mut remaining = data;
+        for _ in 0..32 {
+            let kind = remaining.get(4..8)?;
+            let length = isobmff_box_length(remaining)?;
+            if kind == b"moov" {
+                return Some(FileFormat::Mov);
+            }
+            if !matches!(kind, b"free" | b"wide" | b"skip" | b"mdat") {
+                return None;
+            }
+            remaining = remaining.get(length..)?;
+        }
+        None
+    })
 }
 
 fn ebml_integer(data: &[u8], keep_marker: bool) -> Option<(u64, usize)> {
@@ -470,7 +487,7 @@ fn ebml_doctype(data: &[u8]) -> Option<&[u8]> {
     let start = 4 + length;
     let end = start.checked_add(usize::try_from(size).ok()?)?;
     let mut header = data.get(start..end)?;
-    while !header.is_empty() {
+    for _ in 0..MAX_HEADER_ENTRIES {
         let (id, id_length) = ebml_integer(header, true)?;
         let (size, size_length) = ebml_integer(header.get(id_length..)?, false)?;
         let offset = id_length + size_length;
@@ -498,7 +515,10 @@ fn detect_asf(data: &[u8]) -> FileFormat {
         .min(data.len());
     let mut offset = 30usize;
     let mut audio = false;
-    while offset <= limit.saturating_sub(24) {
+    for _ in 0..MAX_HEADER_ENTRIES {
+        if offset + 24 > limit {
+            break;
+        }
         let object = &data[offset..limit];
         let length = u64::from_le_bytes(object[16..24].try_into().unwrap());
         let Ok(length) = usize::try_from(length) else {
@@ -534,8 +554,9 @@ fn detect_asf(data: &[u8]) -> FileFormat {
     }
 }
 
-fn is_likely_svg(data: &[u8]) -> bool {
-    // Sniff only the XML prolog/root name, without allocating a DOM for MIME detection.
+// None means the prefix ended before the root name. A complete non-SVG root
+// (for example, HTML) never needs the rest of the file copied into WASM.
+fn probe_svg(data: &[u8]) -> Option<bool> {
     let mut remaining = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
     loop {
         remaining = trim_leading_whitespace(remaining);
@@ -565,29 +586,23 @@ fn is_likely_svg(data: &[u8]) -> bool {
                     }
                 }
             }
-            let Some(end) = end else {
-                return false;
-            };
-            remaining = &remaining[end..];
+            remaining = &remaining[end?..];
             continue;
         } else {
+            if remaining.is_empty() {
+                return None;
+            }
             let Some(name) = remaining.strip_prefix(b"<") else {
-                return false;
+                return Some(false);
             };
-            let Some(end) = name
+            let end = name
                 .iter()
-                .position(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
-            else {
-                return false;
-            };
-            return name[..end].rsplit(|b| *b == b':').next() == Some(b"svg");
+                .position(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))?;
+            return Some(name[..end].rsplit(|b| *b == b':').next() == Some(b"svg"));
         };
-        let Some(end) = remaining[prefix.len()..]
+        let end = remaining[prefix.len()..]
             .windows(terminator.len())
-            .position(|w| w == terminator)
-        else {
-            return false;
-        };
+            .position(|w| w == terminator)?;
         remaining = &remaining[prefix.len() + end + terminator.len()..];
     }
 }
@@ -616,12 +631,30 @@ pub struct FileAnalysis {
     pub frame_count: Option<u32>,
     pub duration_ms: Option<u64>,
     pub bit_depth: Option<u8>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u16>,
+    pub audio_sample_format: Option<String>,
+    pub has_image_grid: bool,
     pub color_type: Option<String>,
     pub has_embedded_images: bool,
     pub embedded_image_count: u32,
 }
 
 impl FileAnalysis {
+    /// These containers carry more than the single raster our decoder can return.
+    pub(crate) fn retain_image(&self) -> bool {
+        match self.format {
+            FileFormat::Avif | FileFormat::Heic => {
+                self.is_animated == Some(true)
+                    || self.has_image_grid
+                    || self.has_alpha == Some(true)
+            }
+            FileFormat::Tiff | FileFormat::Ico => self.frame_count.is_some_and(|n| n > 1),
+            FileFormat::Png | FileFormat::Webp => self.is_animated == Some(true),
+            _ => false,
+        }
+    }
+
     pub fn new(format: FileFormat, size: u64) -> Self {
         Self {
             format,
@@ -633,6 +666,10 @@ impl FileAnalysis {
             frame_count: None,
             duration_ms: None,
             bit_depth: None,
+            sample_rate: None,
+            channels: None,
+            audio_sample_format: None,
+            has_image_grid: false,
             color_type: None,
             has_embedded_images: false,
             embedded_image_count: 0,

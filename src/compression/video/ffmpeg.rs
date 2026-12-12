@@ -109,7 +109,7 @@ pub fn get_video_filter_chain(
 
     // Crop first (before resize to work with original coordinates)
     if let Some((w, h, x, y)) = crop {
-        filters.push(format!("crop={}:{}:{}:{}", w, h, x, y));
+        filters.push(format!("crop={}:{}:{}:{}:exact=1", w, h, x, y));
     }
 
     // Scale

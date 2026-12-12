@@ -1,49 +1,55 @@
-# Agent Instructions
+# Agent instructions
 
 ## Architecture
 
 ```
 src/
-├── lib.rs              # WASM entry points
-├── config/             # CompressionConfig schema
-├── detection/          # Magic bytes, MIME mapping
-├── analysis/           # Metadata extraction
-├── validation/         # Config validation
-├── compression/        # Format handlers
-│   ├── image/          # PNG, JPEG, WebP, GIF, SVG, AVIF
-│   ├── audio/          # FFmpeg bridge
-│   └── video/          # FFmpeg bridge
-├── chunking/           # Large file processing + CRC32
-├── storage/            # OPFS/IndexedDB
-├── error.rs            # CompressionError enum
-└── result.rs           # CompressionResult struct
+├── lib.rs            # WASM entry points
+├── config/           # CompressionConfig, output formats, limits
+├── detection/        # Magic bytes, MIME, FileFormat
+├── analysis/         # Metadata only; no full decode for archives
+├── validation/       # Config and conversion checks
+├── compression/
+│   ├── archive.rs    # gzip and single-file ZIP
+│   ├── image/        # raster, SVG, AVIF/HEIC bridge
+│   ├── audio/        # FFmpeg argument planning
+│   └── video/        # FFmpeg argument planning
+├── chunking/         # CompressionInput and separate chunk utilities
+├── storage/          # OPFS / IndexedDB; not used by compress
+├── error.rs
+└── result.rs
 ```
 
 ## Patterns
 
-1. **No tests** — forbidden
-2. **Pure Rust** — no native C deps
-3. **Threshold logic** — output ≤ input always
-4. **FFmpeg bridge** — A/V via external JS
+1. No tests, mocks, or fixtures.
+2. Pure Rust in the crate. No native C dependencies.
+3. A successful result is never larger than the input. Report the detected `format_out` and `unchanged`.
+4. Audio, video, AVIF, and HEIC go through the external JS FFmpeg bridge.
+5. Prefer the existing corpus and 8K runners under `scripts/` for measurement. Do not add one-time scripts or committed sample media.
 
-## Format Extension
+## Format extension
 
-1. Add variant → `FileFormat` enum (`detection/mod.rs`)
-2. Add magic bytes → `FileFormat::detect()`
-3. Add MIME → `detection/mime.rs`
-4. Create handler → `compression/{image,audio}/`
-5. Wire dispatcher → `compression/mod.rs`
+1. Add the variant to `FileFormat` and its magic-byte detection.
+2. Add extension and MIME labels in `detection/mime.rs`.
+3. Add an analyzer only when headers carry useful metadata.
+4. Add an encoder under `compression/` and an `OutputFormat` variant when output is supported.
+5. Wire `default_output`, `can_convert`, and the dispatcher in `compression/mod.rs`.
+
+Detection without an encoder is valid. Those inputs use gzip, ZIP, or a conversion target.
 
 ## Build
 
 ```bash
-./scripts/build.sh web      # → pkg/mmm-js.js, mmm-js_bg.wasm
-./scripts/build.sh node     # → pkg/mmm-node.js, mmm-node_bg.wasm
-./scripts/serve.sh          # Testbench UI (copies FFmpeg from node_modules)
+npm run build:web    # pkg/mmm-js.js and WASM
+npm run build:node   # pkg/mmm-node.js and WASM
+npm run serve        # local bench at http://127.0.0.1:8080/
 ```
 
 ## Gotchas
 
-- **BigInt**: WASM u64 → JS BigInt. Use f64 for JS-exposed sizes.
-- **webp crate**: Native deps fail. Use `image` crate encoder.
-- **FFmpeg**: Requires an external JS bridge. Browser and optional Node bridges are in `bench/`.
+- WASM `u64` becomes a JS BigInt. Expose sizes as `f64`.
+- Do not add the native `webp` crate. The `image` encoder is lossless WebP.
+- FFmpeg is not bundled. Bridges live in `bench/` and are copied into the npm package.
+- Input limit is 200 MiB. Image allocation guards are separate and are not a process RSS cap.
+- Untransformed 16-bit TIFF to PNG must stay on the strip path.

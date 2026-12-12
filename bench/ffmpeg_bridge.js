@@ -1,96 +1,123 @@
-import { outputOptions, errorMessage, validateArgs, validateInputs, bridgeLimits, createQueue, INPUT_OPTIONS, streamCopyCheckArgs, remainingTime } from './ffmpeg_args.js';
+import { acceptOutput, createBridgeQueue, encodingArgs, errorMessage, jobError, remainingTime,
+    streamCopyCheckArgs, validateArgs } from './ffmpeg_args.js';
 
 let ffmpegInstance = null;
-const serialize = createQueue();
-let limits = bridgeLimits();
+const { configure, inspect, execute, executeOwned, executeMultiInput } = createBridgeQueue(run);
 let nextJob = 0;
 
 async function initialize(ffmpeg, options) {
     const methods = ['exec', 'on', 'off', 'writeFile', 'readFile', 'deleteFile', 'createDir', 'deleteDir'];
     if (!ffmpeg || methods.some(method => typeof ffmpeg[method] !== 'function')) throw new TypeError('Invalid FFmpeg instance');
-    const configured = bridgeLimits(options);
-    await serialize(() => { ffmpegInstance = ffmpeg; limits = configured; });
+    if (ffmpeg.loaded === false) throw new Error('Load FFmpeg before initializing the bridge');
+    await configure(options, () => { ffmpegInstance = ffmpeg; });
 }
 function isAvailable() { return ffmpegInstance !== null && ffmpegInstance.loaded !== false; }
 
-function execute(args, inputData) {
-    return enqueue([{ name: 'input.bin', data: inputData }], args, false);
-}
-function executeMultiInput(inputs, args) {
-    return enqueue(inputs, args, true);
-}
-function enqueue(inputs, args, multiInput) {
-    try {
-        const input = validateInputs(inputs);
-        const output = outputOptions(args, multiInput ? input.names : null);
-        return serialize(() => run(input.files, output, multiInput), input.bytes, limits);
-    } catch (error) { return Promise.resolve({ error: errorMessage(error) }); }
-}
-async function run(inputs, output, multiInput) {
-    if (!isAvailable()) return { error: 'FFmpeg not available' };
+async function run(job) {
+    if (!isAvailable()) return { error: 'FFmpeg not available. Reload the media engine and retry.' };
     const ffmpeg = ffmpegInstance;
+    const { inputs, limits } = job;
+    const started = Date.now();
     const directory = `/mmm-${Date.now().toString(36)}-${++nextJob}`;
-    const files = [];
+    const outputFile = `${directory}/output.${job.extension}`;
+    const files = new Set();
     const logs = [];
     let created = false;
     let listening = false;
+    let phase = 'preparing temporary storage';
+    let expired = false;
+    let timer;
+    // FFmpeg's own execution timer cannot settle a lost worker message or a
+    // stalled virtual-filesystem call. Bound the complete job, including cleanup.
+    const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+            expired = true;
+            if (ffmpegInstance === ffmpeg) ffmpegInstance = null;
+            reject(new Error(`The ${limits.timeoutMs} ms job limit expired while ${phase}. Reload the media engine and try a shorter clip or smaller dimensions.`));
+            try { ffmpeg.terminate?.(); } catch {}
+        }, limits.timeoutMs);
+    });
+    const wait = operation => Promise.race([operation, deadline]);
+    const removeFiles = paths => wait(Promise.allSettled(Array.from(paths, async path => {
+        await ffmpeg.deleteFile(path);
+        files.delete(path);
+    })));
     const onLog = ({ message }) => { logs.push(String(message).slice(-2048)); if (logs.length > 20) logs.shift(); };
     try {
-        await ffmpeg.createDir(directory);
+        await wait(ffmpeg.createDir(directory));
         created = true;
-        const outputFile = `${directory}/output.${output.extension}`;
-        files.push(outputFile);
+        files.add(outputFile);
         ffmpeg.on('log', onLog);
         listening = true;
         const paths = new Map();
         for (const [index, input] of inputs.entries()) {
+            phase = `writing input ${index + 1} of ${inputs.length}`;
             const path = `${directory}/input-${index}-${input.name}`;
             paths.set(input.name, path);
-            files.push(path);
-            await ffmpeg.writeFile(path, input.data);
+            files.add(path);
+            if (!input.data.byteLength) throw new Error('Input buffer was detached before encoding. Read the file again and retry.');
+            // writeFile detaches the buffer. Only WASM's private copy can move.
+            await wait(ffmpeg.writeFile(path, job.owned ? input.data : new Uint8Array(input.data)));
+            input.data = null;
         }
-        const args = [...output.args];
-        // Work backwards so inserting input restrictions preserves parsed indexes.
-        for (const index of [...output.inputIndexes].reverse()) {
-            args.splice(index, 2, ...INPUT_OPTIONS, '-i', paths.get(args[index + 1]));
-        }
-        const inputArgs = multiInput ? [] : [...INPUT_OPTIONS, '-i', paths.get(inputs[0].name)];
-        const started = Date.now();
-        const code = await ffmpeg.exec(['-nostdin', '-y', ...inputArgs, ...args, outputFile], limits.timeoutMs);
+        phase = 'encoding media';
+        const code = await wait(ffmpeg.exec(encodingArgs(job, paths, outputFile), remainingTime(started, limits.timeoutMs)));
         if (code !== 0) throw new Error(`FFmpeg exited with code ${code}: ${logs.slice(-5).join(' | ')}`);
-        if (output.codecs.includes('copy')) {
+        // MEMFS keeps the full input until unlink. Release it before allocating
+        // the readback buffer. Any failed deletes are retried in finally.
+        phase = 'releasing input files';
+        await removeFiles(paths.values());
+        if (job.codecs.includes('copy')) {
+            phase = 'checking stream-copy output';
             logs.length = 0;
-            const check = await ffmpeg.exec(streamCopyCheckArgs(outputFile), remainingTime(started, limits.timeoutMs));
+            const check = await wait(ffmpeg.exec(streamCopyCheckArgs(outputFile), remainingTime(started, limits.timeoutMs)));
             if (check !== 0) throw new Error(`Stream-copy output failed its initial decode check: ${logs.slice(-5).join(' | ')}`);
         }
-        const data = await ffmpeg.readFile(outputFile);
-        if (!(data instanceof Uint8Array) || data.length === 0) throw new Error('FFmpeg produced no output');
-        if (data.byteLength > limits.maxOutputBytes) throw new Error('FFmpeg output exceeds the configured byte limit');
-        return { data };
+        phase = 'reading encoded output';
+        const data = await wait(ffmpeg.readFile(outputFile));
+        if (!(data instanceof Uint8Array)) throw new Error('Expected binary output from FFmpeg');
+        return acceptOutput(job, data.byteLength) ? { data } : { retained: true };
     } catch (error) {
-        return { error: errorMessage(error) };
+        return { error: jobError(error, phase, directory, job) };
     } finally {
         // Cleanup must not replace a successful result or the original error.
         if (listening) { try { ffmpeg.off('log', onLog); } catch {} }
-        await Promise.allSettled(files.map(async file => ffmpeg.deleteFile(file)));
-        if (created) { try { await ffmpeg.deleteDir(directory); } catch {} }
+        phase = 'cleaning up temporary files';
+        if (!expired) {
+            try {
+                await removeFiles(files);
+                if (created && !expired) await wait(ffmpeg.deleteDir(directory));
+            } catch { /* The watchdog quarantines an unresponsive engine. */ }
+        }
+        clearTimeout(timer);
     }
 }
 function getVersion() {
-    return serialize(async () => {
+    return inspect(async timeoutMs => {
         if (!isAvailable()) return 'FFmpeg not available';
         const ffmpeg = ffmpegInstance;
         const logs = [];
         let listening = false;
+        let timer;
+        const deadline = new Promise((_, reject) => {
+            timer = setTimeout(() => {
+                if (ffmpegInstance === ffmpeg) ffmpegInstance = null;
+                reject(new Error('Version check timed out; reload the media engine'));
+                try { ffmpeg.terminate?.(); } catch {}
+            }, timeoutMs);
+        });
         const onLog = ({ message }) => { if (logs.length < 20) logs.push(String(message).slice(-2048)); };
         try {
             ffmpeg.on('log', onLog);
             listening = true;
-            const code = await ffmpeg.exec(['-version'], Math.min(limits.timeoutMs, 10000));
+            const code = await Promise.race([ffmpeg.exec(['-version'], timeoutMs), deadline]);
             return code === 0 ? logs.join('\n') : 'Version check failed';
-        } catch { return 'Version check failed'; }
-        finally { if (listening) { try { ffmpeg.off('log', onLog); } catch {} } }
+        } catch (error) { return `Version check failed: ${errorMessage(error)}`; }
+        finally {
+            clearTimeout(timer);
+            if (listening) { try { ffmpeg.off('log', onLog); } catch {} }
+        }
     });
 }
-globalThis.__ffmpeg__ = { initialize, isAvailable, validateArgs, execute, executeMultiInput, getVersion };
+globalThis.__ffmpeg__ = { initialize, isAvailable, validateArgs, execute, executeOwned, executeMultiInput, getVersion };
 export { initialize, isAvailable, validateArgs, execute, executeMultiInput, getVersion };

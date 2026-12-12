@@ -1,9 +1,10 @@
+use crate::compression::output::LimitedOutput;
 use crate::config::CompressionConfig;
 use crate::detection::FileAnalysis;
 use crate::error::{CompressionError, Result};
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, DynamicImage, Frame, ImageDecoder, RgbaImage};
-use std::io::{self, Cursor, Write};
+use std::io::Cursor;
 
 pub async fn compress_gif(
     data: &[u8],
@@ -16,51 +17,50 @@ pub async fn compress_gif(
     {
         return super::compress_generic(data, config, config.output_format).await;
     }
-    let is_animated = analysis.is_animated.unwrap_or(false);
-    let frame_count = analysis.frame_count.unwrap_or(1);
+    Ok(encode_gif(data, analysis, config)?.unwrap_or_else(|| data.to_vec()))
+}
 
-    if is_animated && frame_count > 1 {
+pub(super) fn encode_gif(
+    data: &[u8],
+    analysis: &FileAnalysis,
+    config: &CompressionConfig,
+) -> Result<Option<Vec<u8>>> {
+    if analysis.is_animated == Some(true) {
         compress_animated_gif(data, config)
     } else {
         compress_static_gif(data, config)
     }
 }
 
-fn compress_static_gif(data: &[u8], config: &CompressionConfig) -> Result<Vec<u8>> {
+fn compress_static_gif(data: &[u8], config: &CompressionConfig) -> Result<Option<Vec<u8>>> {
     let original_size = data.len();
     let gif_cfg = config.get_gif_config();
 
     let img = super::apply_transforms(super::decode_image(data)?, config)?;
-    let mut best = None;
-    let mut direct_output = Vec::new();
-    let direct_result = img.write_to(
-        &mut Cursor::new(&mut direct_output),
-        image::ImageFormat::Gif,
-    );
-    if direct_result.is_ok() && !direct_output.is_empty() && direct_output.len() < original_size {
-        best = Some(direct_output);
+    super::check_output_size(crate::config::OutputFormat::Gif, img.width(), img.height())?;
+    let mut direct = LimitedOutput::new(original_size.saturating_sub(1));
+    let encoded = img.write_to(&mut direct, image::ImageFormat::Gif);
+    let best = if encoded.is_ok() && !direct.exceeded && !direct.bytes.is_empty() {
+        Some(direct.bytes)
     } else {
-        drop(direct_output);
+        None
+    };
+    let limit = best
+        .as_ref()
+        .map_or(original_size, Vec::len)
+        .saturating_sub(1);
+    match quantize_gif_frame(&img.into_rgba8(), gif_cfg.max_colors, limit) {
+        Ok(output) => Ok(output.or(best)),
+        Err(_) if best.is_some() => Ok(best),
+        Err(error) => Err(error),
     }
-
-    // Reuse the decoded RGBA allocation when available and retain just one candidate.
-    let rgba = img.into_rgba8();
-    match quantize_gif_frame(&rgba, gif_cfg.max_colors) {
-        Ok(output)
-            if output.len() < original_size
-                && best
-                    .as_ref()
-                    .is_none_or(|current: &Vec<u8>| output.len() < current.len()) =>
-        {
-            best = Some(output);
-        }
-        Err(error) if direct_result.is_err() => return Err(error),
-        _ => {}
-    }
-    Ok(best.unwrap_or_else(|| data.to_vec()))
 }
 
-fn quantize_gif_frame(rgba: &RgbaImage, max_colors: u16) -> Result<Vec<u8>> {
+pub(super) fn quantize_gif_frame(
+    rgba: &RgbaImage,
+    max_colors: u16,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
     let width = rgba.width() as usize;
     let height = rgba.height() as usize;
     if width > u16::MAX as usize || height > u16::MAX as usize {
@@ -106,42 +106,36 @@ fn quantize_gif_frame(rgba: &RgbaImage, max_colors: u16) -> Result<Vec<u8>> {
         }
     }
 
-    let mut output = Vec::new();
-    {
-        use gif::{Encoder, Frame as GifFrame};
-
-        let mut encoder =
-            Encoder::new(&mut output, width as u16, height as u16, &[]).map_err(|e| {
-                CompressionError::EncodeFailed {
-                    format: "GIF".to_string(),
-                    detail: e.to_string(),
-                }
-            })?;
-
-        let gif_palette: Vec<u8> = palette.iter().flat_map(|c| [c[0], c[1], c[2]]).collect();
-
-        let mut frame = GifFrame {
+    let mut output = LimitedOutput::new(limit);
+    let encoded = (|| -> std::result::Result<(), gif::EncodingError> {
+        let mut encoder = gif::Encoder::new(&mut output, width as u16, height as u16, &[])?;
+        let gif_palette = palette.iter().flat_map(|c| [c[0], c[1], c[2]]).collect();
+        let frame = gif::Frame {
             width: width as u16,
             height: height as u16,
             palette: Some(gif_palette),
             buffer: std::borrow::Cow::Owned(pixels),
+            transparent: transparent.map(|index| index as u8),
             ..Default::default()
         };
-
-        frame.transparent = transparent.map(|index| index as u8);
-
-        encoder
-            .write_frame(&frame)
-            .map_err(|e| CompressionError::EncodeFailed {
-                format: "GIF".to_string(),
-                detail: e.to_string(),
-            })?;
+        encoder.write_frame(&frame)?;
+        encoder.into_inner()?;
+        Ok(())
+    })();
+    if output.exceeded {
+        return Ok(None);
     }
-
-    Ok(output)
+    encoded.map_err(|e| CompressionError::EncodeFailed {
+        format: "GIF".into(),
+        detail: e.to_string(),
+    })?;
+    Ok(Some(output.bytes))
 }
 
-fn compress_animated_gif(data: &[u8], config: &CompressionConfig) -> Result<Vec<u8>> {
+fn compress_animated_gif(data: &[u8], config: &CompressionConfig) -> Result<Option<Vec<u8>>> {
+    if config.crop.is_none() && config.resize.is_none() {
+        return recompress_indexed_animation(data, config.preserve_metadata);
+    }
     let decode_error = |e: image::ImageError| CompressionError::DecodeFailed {
         format: "GIF".into(),
         detail: e.to_string(),
@@ -166,11 +160,7 @@ fn compress_animated_gif(data: &[u8], config: &CompressionConfig) -> Result<Vec<
     decoder
         .set_limits(super::decode_limits())
         .map_err(decode_error)?;
-    let mut output = AnimationOutput {
-        bytes: Vec::new(),
-        limit: data.len().min((super::memory_budget() / 4) as usize),
-        exceeded: false,
-    };
+    let mut output = LimitedOutput::new(data.len().saturating_sub(1));
     let encoded = (|| -> Result<()> {
         let mut encoder = image::codecs::gif::GifEncoder::new(&mut output);
         encoder.set_repeat(repeat).map_err(encode_error)?;
@@ -187,39 +177,130 @@ fn compress_animated_gif(data: &[u8], config: &CompressionConfig) -> Result<Vec<
         Ok(())
     })();
     if output.exceeded {
-        return Ok(data.to_vec());
+        return Ok(None);
     }
     encoded?;
-    Ok(if output.bytes.len() < data.len() {
-        output.bytes
-    } else {
-        data.to_vec()
-    })
+    Ok(Some(output.bytes))
 }
 
-// Stop encoding when an animation can no longer satisfy the size contract.
-// This also caps memory for long animations whose composited frames grow greatly.
-struct AnimationOutput {
-    bytes: Vec<u8>,
-    limit: usize,
-    exceeded: bool,
-}
-
-impl Write for AnimationOutput {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
-            self.exceeded = true;
-            return Err(io::Error::other("animation exceeds output size budget"));
+fn recompress_indexed_animation(data: &[u8], preserve_metadata: bool) -> Result<Option<Vec<u8>>> {
+    // Retain local palettes, frame rectangles, transparency, disposal and delay.
+    // Compositing every frame and quantizing it again is both slower and lossy
+    // when successive frames have different 256-color palettes.
+    let Some(extensions) = animation_extensions(data, preserve_metadata) else {
+        // Plain-text rendering extensions cannot be represented by gif::Frame.
+        return Ok(None);
+    };
+    let mut options = gif::DecodeOptions::new();
+    options.set_memory_limit(gif::MemoryLimit::Bytes(
+        std::num::NonZeroU64::new(super::memory_budget() / 4).expect("nonzero memory budget"),
+    ));
+    let mut decoder =
+        options
+            .read_info(Cursor::new(data))
+            .map_err(|error| CompressionError::DecodeFailed {
+                format: "GIF".into(),
+                detail: error.to_string(),
+            })?;
+    let extension_size: usize = extensions.iter().map(|bytes| bytes.len()).sum();
+    let mut output = LimitedOutput::new(data.len().saturating_sub(extension_size + 1));
+    let encoded = (|| -> Result<()> {
+        let encode_error = |error: gif::EncodingError| CompressionError::EncodeFailed {
+            format: "GIF".into(),
+            detail: error.to_string(),
+        };
+        let mut encoder = gif::Encoder::new(
+            &mut output,
+            decoder.width(),
+            decoder.height(),
+            decoder.global_palette().unwrap_or(&[]),
+        )
+        .map_err(encode_error)?;
+        while let Some(frame) =
+            decoder
+                .read_next_frame()
+                .map_err(|error| CompressionError::DecodeFailed {
+                    format: "GIF".into(),
+                    detail: error.to_string(),
+                })?
+        {
+            encoder.write_frame(frame).map_err(encode_error)?;
         }
-        self.bytes
-            .try_reserve(bytes.len())
-            .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    })();
+    if output.exceeded {
+        return Ok(None);
+    }
+    encoded?;
+    if output.bytes.len() >= 13 {
+        // gif::Encoder uses background index zero and square pixels by default.
+        output.bytes[11..13].copy_from_slice(&data[11..13]);
+        // Preserve original application extensions (loop count, ICC, XMP, etc.)
+        // before image data. Some consumers ignore a loop extension at the end.
+        let header_end = gif_header_end(&output.bytes).expect("encoder produced a GIF header");
+        output.bytes.splice(
+            header_end..header_end,
+            extensions.into_iter().flatten().copied(),
+        );
+    }
+    Ok(Some(output.bytes))
+}
+
+fn gif_header_end(data: &[u8]) -> Option<usize> {
+    let flags = *data.get(10)?;
+    let palette_size = if flags & 0x80 != 0 {
+        3 * (2usize << (flags & 7))
+    } else {
+        0
+    };
+    let end = 13 + palette_size;
+    (end <= data.len()).then_some(end)
+}
+
+fn animation_extensions(data: &[u8], preserve_metadata: bool) -> Option<Vec<&[u8]>> {
+    let mut offset = gif_header_end(data)?;
+    let mut extensions = Vec::new();
+    loop {
+        let start = offset;
+        let label = match *data.get(offset)? {
+            0x3b => return Some(extensions),
+            0x21 => {
+                let label = *data.get(offset + 1)?;
+                if label == 0x01 {
+                    return None;
+                }
+                offset += 2;
+                Some(label)
+            }
+            0x2c => {
+                let flags = *data.get(offset + 9)?;
+                offset += 10;
+                if flags & 0x80 != 0 {
+                    offset += 3 * (2usize << (flags & 7));
+                }
+                offset += 1; // Minimum LZW code size.
+                None
+            }
+            _ => return None,
+        };
+        loop {
+            let length = usize::from(*data.get(offset)?);
+            offset = offset.checked_add(length + 1)?;
+            if offset > data.len() {
+                return None;
+            }
+            if length == 0 {
+                break;
+            }
+        }
+        let rendering_extension = label == Some(0xff)
+            && matches!(
+                data.get(start + 3..start + 14),
+                Some(b"NETSCAPE2.0" | b"ANIMEXTS1.0" | b"ICCRGBG1012")
+            );
+        if label.is_some_and(|label| label != 0xf9 && (preserve_metadata || rendering_extension)) {
+            extensions.push(&data[start..offset]);
+        }
     }
 }
 

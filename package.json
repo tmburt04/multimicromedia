@@ -1,7 +1,7 @@
 {
   "name": "multimicromedia",
   "version": "0.2.1",
-  "description": "Pure Rust WebAssembly media compression with optional FFmpeg bridges",
+  "description": "Local file compression and media conversion with Rust, WebAssembly and optional FFmpeg bridges",
   "license": "MIT",
   "type": "module",
   "repository": {
@@ -15,7 +15,12 @@
   "keywords": [
     "wasm",
     "compression",
+    "conversion",
+    "gzip",
+    "zip",
     "image",
+    "audio",
+    "video",
     "png",
     "jpeg",
     "webp",
@@ -75,8 +80,11 @@
     "build:node": "node ./scripts/build.mjs nodejs",
     "build:web": "node ./scripts/build.mjs web",
     "build:all": "node ./scripts/build.mjs all",
-    "benchmark": "node ./scripts/benchmark.mjs",
-    "serve": "bash ./scripts/serve.sh",
+    "benchmark": "node ./scripts/eval-media.mjs",
+    "benchmark:8k": "node ./scripts/benchmark-8k.mjs",
+    "corpus": "node ./scripts/media-corpus.mjs",
+    "eval:media": "node ./scripts/eval-media.mjs",
+    "serve": "node ./scripts/serve.mjs",
     "prepack": "node ./scripts/prepare-package.mjs"
   },
   "devDependencies": {

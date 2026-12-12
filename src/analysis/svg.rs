@@ -10,25 +10,76 @@ const BASE64_DATA_URI_PATTERN: &str =
 static EMBEDDED_IMAGE_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(BASE64_DATA_URI_PATTERN).expect("static data URI regex is valid"));
 
-pub fn analyze_svg(data: &[u8], analysis: &mut FileAnalysis) -> Result<()> {
-    let text = std::str::from_utf8(data).map_err(|_| CompressionError::DecodeFailed {
-        format: "SVG".to_string(),
-        detail: "invalid UTF-8".to_string(),
+// roxmltree 0.20 recurses into each open element. Count nesting before parsing,
+// ignoring markup inside comments, CDATA, processing instructions and quotes.
+fn check_svg_depth(text: &str) -> Result<()> {
+    const MAX_DEPTH: usize = 512;
+    if text.len() <= MAX_DEPTH * 3 {
+        return Ok(());
+    }
+    static TAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?s)<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>|<[^!?<>"'](?:[^<>"']|"[^"<]*"|'[^'<]*')*>|<"#)
+            .expect("static SVG tag regex is valid")
+    });
+    let mut depth = 0usize;
+    for tag in TAG.find_iter(text.as_bytes()).map(|m| m.as_bytes()) {
+        match tag.get(1) {
+            None => break, // Malformed tag. Let the XML parser report the location.
+            Some(b'/') => depth = depth.saturating_sub(1),
+            Some(b'!' | b'?') => {}
+            _ if tag.ends_with(b"/>") => {}
+            _ if depth >= MAX_DEPTH => {
+                return Err(CompressionError::DecodeFailed {
+                    format: "SVG".into(),
+                    detail: format!("element nesting exceeds {MAX_DEPTH} levels"),
+                })
+            }
+            _ => depth += 1,
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_svg(text: &str) -> Result<roxmltree::Document<'_>> {
+    // roxmltree reserves a node for every '<' and an attribute for every '='
+    // before enforcing nodes_limit. Budget 128 bytes per entry for the tree.
+    const MAX_ENTRIES: usize = crate::config::MAX_WASM_MEMORY_MB as usize * 1024 * 1024 / 4 / 128;
+    if text.len() > MAX_ENTRIES
+        && text
+            .bytes()
+            .filter(|b| matches!(b, b'<' | b'='))
+            .nth(MAX_ENTRIES)
+            .is_some()
+    {
+        return Err(CompressionError::MemoryLimitExceeded);
+    }
+    check_svg_depth(text)?;
+    let options = roxmltree::ParsingOptions {
+        nodes_limit: MAX_ENTRIES as u32,
+        ..Default::default()
+    };
+    let doc = roxmltree::Document::parse_with_options(text, options).map_err(|e| {
+        CompressionError::DecodeFailed {
+            format: "SVG".into(),
+            detail: e.to_string(),
+        }
     })?;
-
-    let doc = roxmltree::Document::parse(text).map_err(|e| CompressionError::DecodeFailed {
-        format: "SVG".to_string(),
-        detail: e.to_string(),
-    })?;
-
-    let root = doc.root_element();
-
-    if root.tag_name().name() != "svg" {
+    if doc.root_element().tag_name().name() != "svg" {
         return Err(CompressionError::DecodeFailed {
             format: "SVG".into(),
             detail: "root element must be svg".into(),
         });
     }
+    Ok(doc)
+}
+
+pub fn analyze_svg(data: &[u8], analysis: &mut FileAnalysis) -> Result<()> {
+    let text = std::str::from_utf8(data).map_err(|_| CompressionError::DecodeFailed {
+        format: "SVG".into(),
+        detail: "invalid UTF-8".into(),
+    })?;
+    let doc = parse_svg(text)?;
+    let root = doc.root_element();
     // Explicit pixel dimensions describe the viewport; viewBox is a fallback.
     analysis.width = root
         .attribute("width")
@@ -94,11 +145,29 @@ pub struct EmbeddedImage {
 }
 
 pub fn detect_embedded_images(data: &[u8]) -> Result<Vec<EmbeddedImage>> {
-    Ok(iter_embedded_images(data).collect())
+    Ok(iter_embedded_images(data)
+        .map(|image| EmbeddedImage {
+            format: image.format.into(),
+            data: image.data,
+            offset: image.offset,
+            length: image.length,
+            original_data_uri: String::from_utf8_lossy(
+                &data[image.offset..image.offset + image.length],
+            )
+            .into_owned(),
+        })
+        .collect())
 }
 
-/// Decode only the image being processed instead of retaining every raster at once.
-pub(crate) fn iter_embedded_images(data: &[u8]) -> impl Iterator<Item = EmbeddedImage> + '_ {
+pub(crate) struct EmbeddedRaster<'a> {
+    pub format: &'a str,
+    pub data: Vec<u8>,
+    pub offset: usize,
+    pub length: usize,
+}
+
+/// Decode one raster without making another copy of its base64 URI.
+pub(crate) fn iter_embedded_images(data: &[u8]) -> impl Iterator<Item = EmbeddedRaster<'_>> {
     EMBEDDED_IMAGE_REGEX.captures_iter(data).filter_map(|cap| {
         let format = cap.get(1)?;
         let encoded = cap.get(2)?;
@@ -106,12 +175,11 @@ pub(crate) fn iter_embedded_images(data: &[u8]) -> impl Iterator<Item = Embedded
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(encoded.as_bytes())
             .ok()?;
-        Some(EmbeddedImage {
-            format: String::from_utf8_lossy(format.as_bytes()).into_owned(),
+        Some(EmbeddedRaster {
+            format: std::str::from_utf8(format.as_bytes()).ok()?,
             data: decoded,
             offset: full_match.start(),
             length: full_match.len(),
-            original_data_uri: String::from_utf8_lossy(full_match.as_bytes()).into_owned(),
         })
     })
 }

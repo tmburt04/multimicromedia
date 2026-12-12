@@ -1,20 +1,70 @@
+mod archive;
 pub mod audio;
 pub mod image;
+mod output;
 pub mod video;
 
 use crate::config::{CompressionConfig, OutputFormat};
 use crate::detection::{FileAnalysis, FileFormat};
 use crate::error::{CompressionError, Result};
 use crate::result::{CompressionResult, CompressionStats};
+use std::borrow::Cow;
+
+/// Auto target, before the size check. Explicit stream copy keeps the container.
+pub(crate) fn default_output(analysis: &FileAnalysis) -> Option<OutputFormat> {
+    use FileFormat::*;
+    match analysis.format {
+        format if analysis.retain_image() => OutputFormat::from_file_format(format),
+        Bmp | Ico | Pbm | Pgm | Ppm | Pam | Farbfeld | Tga | Qoi => Some(OutputFormat::Png),
+        Tiff if analysis.bit_depth.is_some_and(|bits| bits <= 16) => Some(OutputFormat::Png),
+        Avif => Some(OutputFormat::Webp),
+        Heic => Some(OutputFormat::Jpeg),
+        Mp3 | Ogg | M4a | Webm => OutputFormat::from_file_format(analysis.format),
+        Opus | Amr => Some(OutputFormat::Opus),
+        format if format.is_audio() => Some(OutputFormat::Aac),
+        format if format.is_video() => Some(OutputFormat::Mp4),
+        format if format.is_file() => Some(OutputFormat::Gzip),
+        format => OutputFormat::from_file_format(format),
+    }
+}
+
+fn media_output(
+    analysis: &FileAnalysis,
+    requested: Option<OutputFormat>,
+    copy: bool,
+) -> Result<OutputFormat> {
+    requested
+        .or_else(|| {
+            if copy {
+                OutputFormat::from_file_format(analysis.format)
+            } else {
+                default_output(analysis)
+            }
+        })
+        .ok_or_else(|| CompressionError::InvalidConfig {
+            field: "output_format".into(),
+            reason: "input container is decode-only; choose a compatible output for stream copy"
+                .into(),
+        })
+}
 
 pub async fn compress(
     data: &[u8],
     analysis: &FileAnalysis,
     config: &CompressionConfig,
 ) -> Result<CompressionResult> {
-    if data.is_empty() {
+    compress_input(Cow::Borrowed(data), analysis, config).await
+}
+
+/// WASM owns its input copy. Move that allocation into the result on fallback.
+pub(crate) async fn compress_input(
+    input: Cow<'_, [u8]>,
+    analysis: &FileAnalysis,
+    config: &CompressionConfig,
+) -> Result<CompressionResult> {
+    if input.is_empty() || input.len() as u64 != analysis.size {
         return Err(CompressionError::InvalidInput {
-            reason: "empty file".into(),
+            reason: "input is empty or does not match the analyzed file size".into(),
         });
     }
     let validation = crate::validation::validate_config_for_input(config, analysis);
@@ -33,102 +83,107 @@ pub async fn compress(
                 .join("; "),
         });
     }
+    #[cfg(target_arch = "wasm32")]
     let start = js_sys::Date::now();
-    let original_size = data.len() as u64;
+    #[cfg(not(target_arch = "wasm32"))]
+    let start = std::time::Instant::now();
 
-    let output_format = config.output_format.or_else(|| {
-        if analysis.format == FileFormat::Avif {
-            Some(OutputFormat::Webp)
-        } else {
-            OutputFormat::from_file_format(analysis.format)
-        }
-    });
-
-    let compressed = match analysis.format {
-        // Image formats
-        FileFormat::Png => image::compress_png(data, config).await?,
-        FileFormat::Jpeg => image::compress_jpeg(data, config, output_format).await?,
-        FileFormat::Webp => image::compress_webp(data, config, output_format).await?,
-        FileFormat::Gif => image::compress_gif(data, analysis, config).await?,
-        FileFormat::Bmp | FileFormat::Tiff | FileFormat::Ico => {
-            image::compress_generic(data, config, output_format).await?
-        }
-        FileFormat::Svg => image::compress_svg(data, config).await?,
-        FileFormat::Avif => image::compress_avif(data, config, output_format).await?,
-        FileFormat::Heic => image::compress_heic(data, config, output_format).await?,
-
-        // Audio formats
-        FileFormat::Mp3
-        | FileFormat::Wav
-        | FileFormat::Flac
-        | FileFormat::Ogg
-        | FileFormat::Aac
-        | FileFormat::Opus
-        | FileFormat::Ac3
-        | FileFormat::Aiff
-        | FileFormat::Amr
-        | FileFormat::Wma => audio::compress_audio(data, analysis, config).await?,
-
-        // Video formats
-        FileFormat::Mp4
-        | FileFormat::Webm
-        | FileFormat::Mov
-        | FileFormat::Avi
-        | FileFormat::Mkv
-        | FileFormat::Wmv
-        | FileFormat::Flv
-        | FileFormat::Mpeg => video::compress_video(data, analysis, config).await?,
-
-        FileFormat::Unknown => {
-            return Err(CompressionError::UnsupportedFormat {
-                detected: "unknown".to_string(),
-                fallback: None,
-            });
-        }
-    };
-
-    // Enforce the size contract for every handler, including external bridges.
-    if compressed.is_empty() {
-        return Err(CompressionError::EncodeFailed {
-            format: analysis.format.extension().into(),
-            detail: "encoder returned empty output".into(),
-        });
-    }
-    let compressed = if compressed.len() > data.len() {
-        data.to_vec()
+    let format = analysis.format;
+    let archive = config.output_format.is_some_and(OutputFormat::is_archive) || format.is_file();
+    let candidate = if archive {
+        archive::encode(&input, format, config)?
+    } else if format == FileFormat::Svg {
+        image::encode_svg(&input, config).await?
+    } else if format.is_image() || config.output_format.is_some_and(|f| f.is_image()) {
+        image::encode_candidate(&input, analysis, config).await?
     } else {
-        compressed
+        let args = media_args(analysis, config)?;
+        audio::encode_media(&input, &args).await?
     };
-    let time_ms = (js_sys::Date::now() - start) as u64;
-    let compressed_size = compressed.len() as u64;
 
-    let format_out = FileFormat::detect(&compressed).extension();
-
-    let stats = CompressionStats::new(
-        original_size,
-        compressed_size,
-        time_ms,
-        analysis.format.extension(),
-        format_out,
+    crate::progress::stage(
+        "compare",
+        "Checking the result",
+        "Checking the output format and size against the original file.",
     );
-
-    let unchanged = compressed == data;
-    Ok(CompressionResult::new(compressed, stats, unchanged))
+    let mut warnings = validation.warnings;
+    let (compressed, format_out, unchanged) = match candidate {
+        Some(bytes) if bytes.is_empty() => {
+            return Err(CompressionError::EncodeFailed {
+                format: format.extension().into(),
+                detail: "encoder returned empty output".into(),
+            })
+        }
+        Some(bytes) if bytes.len() <= input.len() && bytes != input.as_ref() => {
+            let actual = FileFormat::detect(&bytes);
+            if actual == FileFormat::Unknown {
+                return Err(CompressionError::EncodeFailed {
+                    format: format.extension().into(),
+                    detail: "encoder returned an unrecognized file".into(),
+                });
+            }
+            (bytes, actual, false)
+        }
+        _ => (input.into_owned(), format, true),
+    };
+    if unchanged && !archive && !config.preserve_metadata {
+        warnings.push("original retained with all metadata intact".into());
+    }
+    if unchanged && archive {
+        warnings.push(
+            if config.output_format == Some(OutputFormat::Zip) {
+                "ZIP did not reduce the file size; original retained"
+            } else if format == FileFormat::Gzip {
+                "already gzip-compressed; original retained"
+            } else {
+                "gzip did not reduce the file size; original retained"
+            }
+            .into(),
+        );
+    } else if unchanged
+        && (config.resize.is_some()
+            || config.crop.is_some()
+            || config.trim.is_some()
+            || config
+                .output_format
+                .is_some_and(|f| f.file_format() != format))
+    {
+        warnings.push("original retained by the size or preservation policy; the requested conversion or transform was not applied".into());
+    } else if !unchanged
+        && config
+            .output_format
+            .is_some_and(|f| f.file_format() != format_out)
+    {
+        warnings.push(format!(
+            "encoder returned {} instead of the requested format",
+            format_out.extension()
+        ));
+    }
+    #[cfg(target_arch = "wasm32")]
+    let time_ms = (js_sys::Date::now() - start) as u64;
+    #[cfg(not(target_arch = "wasm32"))]
+    let time_ms = start.elapsed().as_millis() as u64;
+    let stats = CompressionStats::new(
+        analysis.size,
+        compressed.len() as u64,
+        time_ms,
+        format.extension(),
+        format_out.extension(),
+    );
+    Ok(CompressionResult::new(
+        compressed, stats, unchanged, warnings,
+    ))
 }
 
-pub fn select_best_output(
-    candidates: Vec<Vec<u8>>,
-    original_size: usize,
-    threshold_pct: f64,
-) -> Vec<u8> {
-    candidates
-        .into_iter()
-        .filter(|candidate| !candidate.is_empty() && candidate.len() <= original_size)
-        .min_by_key(Vec::len)
-        .filter(|best| {
-            original_size > 0
-                && (original_size - best.len()) as f64 * 100.0 / original_size as f64
-                    >= threshold_pct
-        })
-        .unwrap_or_default()
+pub(crate) fn media_args(
+    analysis: &FileAnalysis,
+    config: &CompressionConfig,
+) -> Result<Vec<String>> {
+    let defaults = crate::config::FfmpegConfig::default();
+    let ffmpeg = config.ffmpeg.as_ref().unwrap_or(&defaults);
+    if analysis.format.is_audio() || config.output_format.is_some_and(|f| f.is_audio()) {
+        audio::build_audio_args(analysis, config, ffmpeg)
+    } else {
+        video::build_video_args(analysis, config, ffmpeg)
+    }
 }

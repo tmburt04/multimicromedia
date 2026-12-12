@@ -4,13 +4,16 @@ pub mod compression;
 pub mod config;
 pub mod detection;
 pub mod error;
+mod progress;
 pub mod result;
 pub mod storage;
 pub mod validation;
 
-use config::CompressionConfig;
-use detection::{FileFormat, MimeMapping};
+use chunking::CompressionInput;
+use config::{CompressionConfig, OutputFormat};
+use detection::{FileAnalysis, FileFormat, MimeMapping};
 use error::CompressionError;
+use js_sys::Uint8Array;
 use result::CompressionResult;
 use wasm_bindgen::prelude::*;
 
@@ -19,26 +22,34 @@ pub fn init_panic_hook() {
     console_error_panic_hook::set_once();
 }
 
-#[wasm_bindgen]
 pub fn detect_file_type(data: &[u8]) -> String {
-    let format = FileFormat::detect(data);
-    format.extension().to_string()
+    FileFormat::detect(data).extension().into()
 }
 
-#[wasm_bindgen]
 pub fn detect_file_mime(data: &[u8]) -> String {
-    let format = FileFormat::detect(data);
-    format.mime_type().to_string()
+    FileFormat::detect(data).mime_type().into()
+}
+
+/// Read a signature and footer first; copy more only for variable-length headers.
+#[wasm_bindgen(js_name = detect_file_type)]
+pub fn detect_file_type_js(data: &Uint8Array) -> Result<String, JsValue> {
+    Ok(chunking::detect_array(data)?.extension().into())
+}
+
+#[wasm_bindgen(js_name = detect_file_mime)]
+pub fn detect_file_mime_js(data: &Uint8Array) -> Result<String, JsValue> {
+    Ok(chunking::detect_array(data)?.mime_type().into())
 }
 
 #[wasm_bindgen]
 pub fn validate_config(config_json: &str) -> Result<JsValue, JsValue> {
     init_panic_hook();
-
     let config = CompressionConfig::from_json(config_json)?;
-    let result = config.validate(None);
+    validation_json(&config.validate(None))
+}
 
-    serde_json::to_string(&result)
+fn validation_json(result: &result::ValidationResult) -> Result<JsValue, JsValue> {
+    serde_json::to_string(result)
         .map(|s| s.into())
         .map_err(|e| {
             CompressionError::InvalidConfig {
@@ -50,68 +61,82 @@ pub fn validate_config(config_json: &str) -> Result<JsValue, JsValue> {
 }
 
 #[wasm_bindgen]
-pub fn validate_config_for_file(config_json: &str, data: &[u8]) -> Result<JsValue, JsValue> {
+pub fn validate_config_for_file(config_json: &str, data: &Uint8Array) -> Result<JsValue, JsValue> {
     init_panic_hook();
 
     let config = CompressionConfig::from_json(config_json)?;
-    let analysis = analysis::analyze_file(data)?;
-    let result = validation::validate_config_for_input(&config, &analysis);
-
-    serde_json::to_string(&result)
-        .map(|s| s.into())
-        .map_err(|e| {
-            CompressionError::InvalidConfig {
-                field: "json".to_string(),
-                reason: e.to_string(),
-            }
-            .into()
-        })
+    let mut result = config.validate(None);
+    if let Err(CompressionError::InvalidConfig { field, reason }) =
+        chunking::validate_size(chunking::input_size(data)?)
+    {
+        result.add_error(&field, &reason);
+    }
+    if result.valid {
+        let archive = config.output_format.is_some_and(OutputFormat::is_archive);
+        let analysis = chunking::analyze_array(data, archive)?;
+        result = validation::validate_config_for_input(&config, &analysis);
+    }
+    validation_json(&result)
 }
 
-#[wasm_bindgen]
-pub async fn compress(data: &[u8], config_json: &str) -> Result<CompressionResult, JsValue> {
-    init_panic_hook();
-
+fn parse_config(config_json: &str) -> Result<CompressionConfig, CompressionError> {
     let config = CompressionConfig::from_json(config_json)?;
-
-    // Reject invalid settings before scanning headers or an animated file's frames.
     if let Some(error) = config.validate(None).errors.into_iter().next() {
         return Err(CompressionError::InvalidConfig {
             field: error.field,
             reason: error.message,
-        }
-        .into());
+        });
     }
+    Ok(config)
+}
 
-    let analysis = analysis::analyze_file(data)?;
-
-    compression::compress(data, &analysis, &config)
-        .await
-        .map_err(|e| e.into())
+/// Compress or convert one file. Inspect format_out and unchanged before taking the bytes.
+#[wasm_bindgen]
+pub async fn compress(data: &Uint8Array, config_json: &str) -> Result<CompressionResult, JsValue> {
+    let config = parse_config(config_json)?;
+    CompressionInput::from_array(data)?.run(config).await
 }
 
 #[wasm_bindgen]
-pub async fn compress_with_defaults(data: &[u8]) -> Result<CompressionResult, JsValue> {
-    init_panic_hook();
-
-    let config = CompressionConfig::default();
-    let analysis = analysis::analyze_file(data)?;
-
-    compression::compress(data, &analysis, &config)
+pub async fn compress_with_defaults(data: &Uint8Array) -> Result<CompressionResult, JsValue> {
+    CompressionInput::from_array(data)?
+        .run(CompressionConfig::default())
         .await
-        .map_err(|e| e.into())
 }
 
 #[wasm_bindgen]
-pub fn analyze_file(data: &[u8]) -> Result<JsValue, JsValue> {
-    init_panic_hook();
+pub fn analyze_file(data: &Uint8Array) -> Result<JsValue, JsValue> {
+    Ok(analysis_to_js(&chunking::analyze_array(data, false)?))
+}
 
-    let analysis = analysis::analyze_file(data)?;
-
+fn analysis_to_js(analysis: &FileAnalysis) -> JsValue {
     let obj = js_sys::Object::new();
     let _ = js_sys::Reflect::set(&obj, &"format".into(), &analysis.format.extension().into());
     let _ = js_sys::Reflect::set(&obj, &"mime".into(), &analysis.format.mime_type().into());
     let _ = js_sys::Reflect::set(&obj, &"size".into(), &(analysis.size as f64).into());
+    let retained = analysis.retain_image() || analysis.format == FileFormat::Gzip;
+    let auto = compression::default_output(analysis)
+        .map(|output| output.extension())
+        .unwrap_or_else(|| analysis.format.extension());
+    let _ = js_sys::Reflect::set(&obj, &"defaultOutput".into(), &auto.into());
+    let _ = js_sys::Reflect::set(&obj, &"preserveOriginal".into(), &retained.into());
+    let _ = js_sys::Reflect::set(
+        &obj,
+        &"requiresFFmpeg".into(),
+        &(analysis.format.requires_ffmpeg() && !retained).into(),
+    );
+    let outputs = js_sys::Array::new();
+    for output in get_output_formats(Some(analysis.format)) {
+        if !matches!(output, "gz" | "zip")
+            && (retained
+                || (analysis.is_animated == Some(true) && output != analysis.format.extension())
+                || (analysis.has_alpha == Some(true) && matches!(output, "pgm" | "ppm")))
+        {
+            continue;
+        }
+        outputs.push(&output.into());
+    }
+    let _ = js_sys::Reflect::set(&obj, &"outputFormats".into(), &outputs);
 
     if let Some(w) = analysis.width {
         let _ = js_sys::Reflect::set(&obj, &"width".into(), &(w as f64).into());
@@ -134,6 +159,18 @@ pub fn analyze_file(data: &[u8]) -> Result<JsValue, JsValue> {
     if let Some(depth) = analysis.bit_depth {
         let _ = js_sys::Reflect::set(&obj, &"bitDepth".into(), &(depth as f64).into());
     }
+    if let Some(rate) = analysis.sample_rate {
+        let _ = js_sys::Reflect::set(&obj, &"sampleRate".into(), &(rate as f64).into());
+    }
+    if let Some(channels) = analysis.channels {
+        let _ = js_sys::Reflect::set(&obj, &"channels".into(), &(channels as f64).into());
+    }
+    if let Some(format) = &analysis.audio_sample_format {
+        let _ = js_sys::Reflect::set(&obj, &"audioSampleFormat".into(), &format.as_str().into());
+    }
+    if analysis.has_image_grid {
+        let _ = js_sys::Reflect::set(&obj, &"hasImageGrid".into(), &true.into());
+    }
     if analysis.has_embedded_images {
         let _ = js_sys::Reflect::set(&obj, &"hasEmbeddedImages".into(), &true.into());
         let _ = js_sys::Reflect::set(
@@ -143,43 +180,38 @@ pub fn analyze_file(data: &[u8]) -> Result<JsValue, JsValue> {
         );
     }
 
-    Ok(obj.into())
+    obj.into()
 }
 
+/// Input groups. `canEncode` describes implemented outputs, not installed FFmpeg codecs.
 #[wasm_bindgen]
 pub fn get_supported_formats() -> JsValue {
     let obj = js_sys::Object::new();
-
-    // Image formats
-    let images = js_sys::Array::new();
-    for format in MimeMapping::image_formats() {
-        let fmt = js_sys::Object::new();
-        let _ = js_sys::Reflect::set(&fmt, &"extension".into(), &format.extension().into());
-        let _ = js_sys::Reflect::set(&fmt, &"mime".into(), &format.mime_type().into());
-        images.push(&fmt);
+    for (name, formats) in [
+        ("images", detection::IMAGES),
+        ("audio", detection::AUDIO),
+        ("video", detection::VIDEO),
+        ("files", detection::FILES),
+    ] {
+        let group = js_sys::Array::new();
+        for &format in formats {
+            let fmt = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(&fmt, &"extension".into(), &format.extension().into());
+            let _ = js_sys::Reflect::set(&fmt, &"mime".into(), &format.mime_type().into());
+            let _ = js_sys::Reflect::set(
+                &fmt,
+                &"canEncode".into(),
+                &OutputFormat::from_file_format(format).is_some().into(),
+            );
+            let _ = js_sys::Reflect::set(
+                &fmt,
+                &"requiresFFmpeg".into(),
+                &format.requires_ffmpeg().into(),
+            );
+            group.push(&fmt);
+        }
+        let _ = js_sys::Reflect::set(&obj, &name.into(), &group);
     }
-    let _ = js_sys::Reflect::set(&obj, &"images".into(), &images);
-
-    // Audio formats
-    let audio = js_sys::Array::new();
-    for format in MimeMapping::audio_formats() {
-        let fmt = js_sys::Object::new();
-        let _ = js_sys::Reflect::set(&fmt, &"extension".into(), &format.extension().into());
-        let _ = js_sys::Reflect::set(&fmt, &"mime".into(), &format.mime_type().into());
-        audio.push(&fmt);
-    }
-    let _ = js_sys::Reflect::set(&obj, &"audio".into(), &audio);
-
-    // Video formats
-    let video = js_sys::Array::new();
-    for format in MimeMapping::video_formats() {
-        let fmt = js_sys::Object::new();
-        let _ = js_sys::Reflect::set(&fmt, &"extension".into(), &format.extension().into());
-        let _ = js_sys::Reflect::set(&fmt, &"mime".into(), &format.mime_type().into());
-        video.push(&fmt);
-    }
-    let _ = js_sys::Reflect::set(&obj, &"video".into(), &video);
-
     obj.into()
 }
 
@@ -245,24 +277,13 @@ impl CompressionConfigBuilder {
     #[wasm_bindgen]
     pub fn output_format(mut self, format: &str) -> Result<Self, JsValue> {
         let detected = FileFormat::from_extension(format);
-        if matches!(
-            detected,
-            FileFormat::Heic | FileFormat::Svg | FileFormat::Unknown
-        ) {
-            return Err(CompressionError::InvalidConfig {
-                field: "output_format".into(),
-                reason: format!("unsupported output format '{format}'"),
-            }
-            .into());
-        }
-        self.config.output_format = Some(
-            config::OutputFormat::from_file_format(detected).ok_or_else(|| {
+        self.config.output_format =
+            Some(OutputFormat::from_file_format(detected).ok_or_else(|| {
                 CompressionError::InvalidConfig {
                     field: "output_format".into(),
                     reason: format!("unsupported format '{format}'"),
                 }
-            })?,
-        );
+            })?);
         Ok(self)
     }
 
@@ -328,30 +349,33 @@ pub fn get_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// Returns config schema for UI form generation.
-/// Optionally pass file data to get format-specific options.
-#[wasm_bindgen]
 pub fn get_config_schema(data: Option<Vec<u8>>) -> JsValue {
-    let format = data
-        .as_ref()
-        .map(|d| FileFormat::detect(d))
-        .unwrap_or(FileFormat::Unknown);
+    config_schema(data.as_deref().map(FileFormat::detect))
+}
 
-    let is_image = format.is_image() || format == FileFormat::Unknown;
-    let is_audio = format.is_audio() || format == FileFormat::Unknown;
-    let is_video = format.is_video() || format == FileFormat::Unknown;
+/// Form fields for the detected format. Use file-aware validation for actual settings.
+#[wasm_bindgen(js_name = get_config_schema)]
+pub fn get_config_schema_js(data: Option<Uint8Array>) -> Result<JsValue, JsValue> {
+    Ok(config_schema(
+        data.as_ref().map(chunking::detect_array).transpose()?,
+    ))
+}
+
+fn config_schema(format: Option<FileFormat>) -> JsValue {
+    let is_image = format.is_none_or(|f| f.is_image());
+    let is_audio = format.is_none_or(|f| f.is_audio());
+    let is_video = format.is_none_or(|f| f.is_video());
 
     let schema = js_sys::Array::new();
 
-    // Quality - applies to all
     let quality = build_field(
         "quality",
         "number",
         "Quality",
-        "Compression quality (1-100, higher = better quality)",
+        "Encoding quality, or compression effort for lossless formats",
         &serde_json::json!(80),
         Some(&serde_json::json!({"min": 1, "max": 100})),
-        &["image", "audio", "video"],
+        &["image", "audio", "video", "file"],
     );
     schema.push(&quality);
 
@@ -361,15 +385,24 @@ pub fn get_config_schema(data: Option<Vec<u8>>) -> JsValue {
         "output_format",
         "select",
         "Output Format",
-        "Convert to a different format",
+        "Convert media or request a lossless gzip or ZIP archive",
         &serde_json::json!(null),
         Some(&serde_json::json!({"options": formats})),
-        &["image", "audio", "video"],
+        &["image", "audio", "video", "file"],
     );
     schema.push(&output_format);
+    schema.push(&build_field(
+        "zip_name",
+        "text",
+        "ZIP filename",
+        "Optional filename inside a single-file ZIP, without a directory",
+        &serde_json::json!(null),
+        None,
+        &["image", "audio", "video", "file"],
+    ));
 
     // Raster/video transforms
-    if (is_image || is_video) && format != FileFormat::Svg {
+    if (is_image || is_video) && format != Some(FileFormat::Svg) {
         // Resize
         let resize_width = build_field(
             "resize.width",
@@ -403,9 +436,6 @@ pub fn get_config_schema(data: Option<Vec<u8>>) -> JsValue {
             &["image", "video"],
         );
         schema.push(&resize_mode);
-    }
-
-    if is_image {
         // PNG options
         let png_quantize = build_field(
             "png.quantize",
@@ -414,7 +444,7 @@ pub fn get_config_schema(data: Option<Vec<u8>>) -> JsValue {
             "Reduce colors for smaller files (lossy)",
             &serde_json::json!(false),
             None,
-            &["image"],
+            &["image", "video"],
         );
         schema.push(&png_quantize);
 
@@ -422,14 +452,14 @@ pub fn get_config_schema(data: Option<Vec<u8>>) -> JsValue {
             "png.compression_level",
             "number",
             "PNG Compression",
-            "Compression level (0-9, higher = smaller)",
+            "Compression effort (0–9); higher levels can take longer",
             &serde_json::json!(6),
             Some(&serde_json::json!({"min": 0, "max": 9})),
-            &["image"],
+            &["image", "video"],
         );
         schema.push(&png_compression);
-
-        // SVG options
+    }
+    if format.is_none() || format == Some(FileFormat::Svg) {
         let svg_minify = build_field(
             "svg.minify",
             "boolean",
@@ -448,7 +478,7 @@ pub fn get_config_schema(data: Option<Vec<u8>>) -> JsValue {
             "trim.start_ms",
             "number",
             "Trim Start (ms)",
-            "Start time in milliseconds",
+            "Start time or video frame position in milliseconds",
             &serde_json::json!(null),
             Some(&serde_json::json!({"min": 0})),
             &["audio", "video"],
@@ -518,7 +548,9 @@ pub fn get_config_schema(data: Option<Vec<u8>>) -> JsValue {
         schema.push(&preset);
     }
 
-    // Metadata
+    if format.is_some_and(|f| f.is_file()) {
+        return schema.into();
+    }
     let preserve_metadata = build_field(
         "preserve_metadata",
         "boolean",
@@ -594,21 +626,10 @@ fn build_field(
     obj.into()
 }
 
-fn get_output_formats(input: FileFormat) -> Vec<&'static str> {
-    MimeMapping::image_formats()
-        .into_iter()
-        .chain(MimeMapping::audio_formats())
-        .chain(MimeMapping::video_formats())
-        .filter(|format| {
-            !matches!(
-                format,
-                FileFormat::Svg | FileFormat::Avif | FileFormat::Heic
-            )
-        })
-        .filter(|format| {
-            input == FileFormat::Unknown
-                || validation::validate_format_conversion(input, *format).valid
-        })
+fn get_output_formats(input: Option<FileFormat>) -> Vec<&'static str> {
+    MimeMapping::formats()
+        .filter(|format| OutputFormat::from_file_format(*format).is_some())
+        .filter(|format| input.is_none_or(|f| validation::can_convert(f, *format)))
         .map(|format| format.extension())
         .collect()
 }

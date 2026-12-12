@@ -1,23 +1,24 @@
 /** Optional Node bridge; the Rust/WASM library has no native dependencies. */
 import { spawn } from 'node:child_process';
 import { writeFile, readFile, rm, mkdtemp, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { outputOptions, errorMessage, validateArgs as validateOutputArgs, validateInputs, bridgeLimits, createQueue, INPUT_OPTIONS, streamCopyCheckArgs, remainingTime } from './ffmpeg_args.js';
+import { acceptOutput, createBridgeQueue, encodingArgs, errorMessage, jobError, remainingTime,
+    streamCopyCheckArgs, validateArgs as validateOutputArgs } from './ffmpeg_args.js';
 
 let ffmpegPath = null;
 let encoders = null;
-let limits = bridgeLimits();
-const serialize = createQueue();
+const { configure, inspect, execute, executeOwned, executeMultiInput } = createBridgeQueue(run);
 async function initialize(options) {
-    const configured = bridgeLimits(options);
-    return serialize(async () => {
-        limits = configured;
+    return configure(options, async () => {
         if (ffmpegPath) return true;
         const candidates = [process.env.FFMPEG_PATH];
         try { candidates.push((await import('ffmpeg-static')).default); } catch {}
         candidates.push('ffmpeg');
-        for (const candidate of candidates.filter(Boolean)) {
+        for (const path of candidates.filter(Boolean)) {
+            // Encoding uses a private working directory. Resolve relative binary
+            // paths here while leaving bare commands available for PATH lookup.
+            const candidate = /[\\/]/.test(path) ? resolve(path) : path;
             try {
                 await execPromise(candidate, ['-version'], 10000);
                 ffmpegPath = candidate;
@@ -61,50 +62,48 @@ function execPromise(command, args, timeoutMs = 10000, cwd) {
 }
 function isAvailable() { return ffmpegPath !== null; }
 function validateArgs(args) { return validateOutputArgs(args, encoders); }
-function execute(args, inputData) {
-    return enqueue([{ name: 'input.bin', data: inputData }], args, false);
-}
-function executeMultiInput(inputs, args) {
-    return enqueue(inputs, args, true);
-}
-function enqueue(inputs, args, multiInput) {
-    try {
-        const input = validateInputs(inputs);
-        const output = outputOptions(args, multiInput ? input.names : null);
-        return serialize(() => run(input.files, output, multiInput), input.bytes, limits);
-    } catch (error) { return Promise.resolve({ error: errorMessage(error) }); }
-}
-async function run(inputs, output, multiInput) {
-    if (!isAvailable()) return { error: 'FFmpeg not available' };
+async function run(job) {
+    if (!isAvailable()) return { error: 'FFmpeg not available. Initialize the Node bridge with an installed FFmpeg binary and retry.' };
+    const started = Date.now();
+    const { inputs, limits } = job;
+    const remaining = () => remainingTime(started, limits.timeoutMs);
     let directory;
+    let phase = 'preparing temporary storage';
     try {
-        directory = await mkdtemp(join(tmpdir(), 'mmm-ffmpeg-'));
-        const outputFile = join(directory, `output.${output.extension}`);
+        directory = await mkdtemp(resolve(tmpdir(), 'mmm-ffmpeg-'));
+        const outputFile = join(directory, `output.${job.extension}`);
         const paths = new Map();
         for (const [index, input] of inputs.entries()) {
+            phase = `writing input ${index + 1} of ${inputs.length}`;
             const path = join(directory, `input-${index}-${input.name}`);
             paths.set(input.name, path);
-            await writeFile(path, input.data);
+            if (!input.data.byteLength) throw new Error('Input buffer was detached before encoding. Read the file again and retry.');
+            await writeFile(path, input.data, { signal: AbortSignal.timeout(remaining()) });
+            // Release our reference to WASM's private copy before encoding.
+            input.data = null;
         }
-        const args = [...output.args];
-        for (const index of [...output.inputIndexes].reverse()) {
-            args.splice(index, 2, ...INPUT_OPTIONS, '-i', paths.get(args[index + 1]));
-        }
-        const inputArgs = multiInput ? [] : [...INPUT_OPTIONS, '-i', paths.get(inputs[0].name)];
-        const started = Date.now();
-        await execPromise(ffmpegPath, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', ...inputArgs, ...args, outputFile], limits.timeoutMs, directory);
+        phase = 'encoding media';
+        await execPromise(ffmpegPath, encodingArgs(job, paths, outputFile), remaining(), directory);
+        phase = 'inspecting encoded output';
         const info = await stat(outputFile);
-        if (!info.isFile() || info.size > limits.maxOutputBytes) throw new Error('FFmpeg output exceeds the configured byte limit or is not a file');
-        if (output.codecs.includes('copy')) {
-            try { await execPromise(ffmpegPath, streamCopyCheckArgs(outputFile), remainingTime(started, limits.timeoutMs), directory); }
+        if (!info.isFile()) throw new Error('Encoder output is not a regular file');
+        if (!acceptOutput(job, info.size)) return { retained: true };
+        if (job.codecs.includes('copy')) {
+            phase = 'checking stream-copy output';
+            try { await execPromise(ffmpegPath, streamCopyCheckArgs(outputFile), remaining(), directory); }
             catch (error) { throw new Error(`Stream-copy output failed its initial decode check: ${errorMessage(error)}`); }
         }
         // Buffer already extends Uint8Array; avoid duplicating the whole output.
-        const data = await readFile(outputFile);
-        if (!data.length) throw new Error('FFmpeg produced no output');
+        phase = 'reading encoded output';
+        const data = await readFile(outputFile, { signal: AbortSignal.timeout(remaining()) });
+        if (data.byteLength !== info.size) throw new Error('Encoded output changed while reading. Retry the operation.');
         return { data };
-    } catch (error) { return { error: errorMessage(error) }; }
-    finally {
+    } catch (error) {
+        const detail = error?.cause?.name === 'TimeoutError'
+            ? `FFmpeg exceeded its ${limits.timeoutMs} ms execution limit`
+            : error;
+        return { error: jobError(detail, phase, directory, job) };
+    } finally {
         // directory comes directly from mkdtemp under the named mmm-ffmpeg prefix.
         if (directory) {
             try { await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {}
@@ -112,11 +111,11 @@ async function run(inputs, output, multiInput) {
     }
 }
 function getVersion() {
-    return serialize(async () => {
+    return inspect(async timeoutMs => {
         if (!isAvailable()) return 'FFmpeg not available';
-        try { return (await execPromise(ffmpegPath, ['-version'])).stdout.split('\n')[0]; }
-        catch { return 'Version check failed'; }
+        try { return (await execPromise(ffmpegPath, ['-version'], timeoutMs)).stdout.split(/\r?\n/, 1)[0]; }
+        catch (error) { return `Version check failed: ${errorMessage(error)}`; }
     });
 }
-globalThis.__ffmpeg__ = { initialize, isAvailable, validateArgs, execute, executeMultiInput, getVersion };
+globalThis.__ffmpeg__ = { initialize, isAvailable, validateArgs, execute, executeOwned, executeMultiInput, getVersion };
 export { initialize, isAvailable, validateArgs, execute, executeMultiInput, getVersion };

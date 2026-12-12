@@ -7,73 +7,42 @@ use crate::error::{CompressionError, Result};
 use crate::result::ValidationResult;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum OutputFormat {
-    // Images
-    Png,
-    #[serde(alias = "jpg")]
-    Jpeg,
-    Webp,
-    Avif,
-    Gif,
-    Bmp,
-    Tiff,
-    Ico,
-    // Audio
-    Mp3,
-    Wav,
-    Flac,
-    Ogg,
-    Aac,
-    Opus,
-    Ac3,
-    Aiff,
-    Amr,
-    Wma,
-    // Video
-    Mp4,
-    Webm,
-    Mov,
-    Avi,
-    Mkv,
-    Wmv,
-    Flv,
-    #[serde(alias = "mpg")]
-    Mpeg,
+// Keep both conversions and serde aliases in sync. Detection also includes
+// input-only formats, which must not silently become different encoders.
+macro_rules! output_formats {
+    ($($(#[$attr:meta])* $name:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        pub enum OutputFormat {
+            $($(#[$attr])* $name),+
+        }
+
+        impl OutputFormat {
+            pub fn file_format(self) -> FileFormat {
+                match self { $(Self::$name => FileFormat::$name),+ }
+            }
+
+            pub fn from_file_format(format: FileFormat) -> Option<Self> {
+                match format {
+                    $(FileFormat::$name => Some(Self::$name),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+output_formats! {
+    Png, #[serde(alias = "jpg")] Jpeg, Webp, Avif, Gif, Bmp, #[serde(alias = "tif")] Tiff, Ico,
+    Pgm, Ppm, Pam, Qoi, Tga, #[serde(alias = "ff")] Farbfeld,
+    Mp3, Wav, Flac, Ogg, Aac, Opus, Ac3, Aiff, Amr, Wma, M4a, Mp2, Eac3, Au, Caf,
+    #[serde(alias = "wv")] WavPack, Tta,
+    Mp4, Webm, Mov, Avi, Mkv, Wmv, Flv, #[serde(alias = "mpg")] Mpeg,
+    #[serde(alias = "ts")] MpegTs, Ogv, #[serde(rename = "3gp")] ThreeGp,
+    #[serde(alias = "gz")] Gzip, Zip,
 }
 
 impl OutputFormat {
-    pub fn file_format(self) -> FileFormat {
-        match self {
-            Self::Png => FileFormat::Png,
-            Self::Jpeg => FileFormat::Jpeg,
-            Self::Webp => FileFormat::Webp,
-            Self::Avif => FileFormat::Avif,
-            Self::Gif => FileFormat::Gif,
-            Self::Bmp => FileFormat::Bmp,
-            Self::Tiff => FileFormat::Tiff,
-            Self::Ico => FileFormat::Ico,
-            Self::Mp3 => FileFormat::Mp3,
-            Self::Wav => FileFormat::Wav,
-            Self::Flac => FileFormat::Flac,
-            Self::Ogg => FileFormat::Ogg,
-            Self::Aac => FileFormat::Aac,
-            Self::Opus => FileFormat::Opus,
-            Self::Ac3 => FileFormat::Ac3,
-            Self::Aiff => FileFormat::Aiff,
-            Self::Amr => FileFormat::Amr,
-            Self::Wma => FileFormat::Wma,
-            Self::Mp4 => FileFormat::Mp4,
-            Self::Webm => FileFormat::Webm,
-            Self::Mov => FileFormat::Mov,
-            Self::Avi => FileFormat::Avi,
-            Self::Mkv => FileFormat::Mkv,
-            Self::Wmv => FileFormat::Wmv,
-            Self::Flv => FileFormat::Flv,
-            Self::Mpeg => FileFormat::Mpeg,
-        }
-    }
     pub fn extension(&self) -> &'static str {
         self.file_format().extension()
     }
@@ -89,39 +58,8 @@ impl OutputFormat {
     pub fn is_video(&self) -> bool {
         self.file_format().is_video()
     }
-
-    pub fn from_file_format(format: FileFormat) -> Option<Self> {
-        match format {
-            FileFormat::Png => Some(OutputFormat::Png),
-            FileFormat::Jpeg => Some(OutputFormat::Jpeg),
-            FileFormat::Webp => Some(OutputFormat::Webp),
-            FileFormat::Avif => Some(OutputFormat::Avif),
-            FileFormat::Gif => Some(OutputFormat::Gif),
-            FileFormat::Bmp => Some(OutputFormat::Bmp),
-            FileFormat::Tiff => Some(OutputFormat::Tiff),
-            FileFormat::Ico => Some(OutputFormat::Ico),
-            FileFormat::Svg => None,
-            FileFormat::Heic => Some(OutputFormat::Jpeg),
-            FileFormat::Mp3 => Some(OutputFormat::Mp3),
-            FileFormat::Wav => Some(OutputFormat::Wav),
-            FileFormat::Flac => Some(OutputFormat::Flac),
-            FileFormat::Ogg => Some(OutputFormat::Ogg),
-            FileFormat::Aac => Some(OutputFormat::Aac),
-            FileFormat::Opus => Some(OutputFormat::Opus),
-            FileFormat::Ac3 => Some(OutputFormat::Ac3),
-            FileFormat::Aiff => Some(OutputFormat::Aiff),
-            FileFormat::Amr => Some(OutputFormat::Amr),
-            FileFormat::Wma => Some(OutputFormat::Wma),
-            FileFormat::Mp4 => Some(OutputFormat::Mp4),
-            FileFormat::Webm => Some(OutputFormat::Webm),
-            FileFormat::Mov => Some(OutputFormat::Mov),
-            FileFormat::Avi => Some(OutputFormat::Avi),
-            FileFormat::Mkv => Some(OutputFormat::Mkv),
-            FileFormat::Wmv => Some(OutputFormat::Wmv),
-            FileFormat::Flv => Some(OutputFormat::Flv),
-            FileFormat::Mpeg => Some(OutputFormat::Mpeg),
-            FileFormat::Unknown => None,
-        }
+    pub fn is_archive(self) -> bool {
+        matches!(self, Self::Gzip | Self::Zip)
     }
 }
 
@@ -273,7 +211,7 @@ impl Default for WebpConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-/// Compatibility settings; AVIF encoding is not implemented.
+/// Still AVIF output through an FFmpeg build with libaom and the AVIF muxer.
 #[serde(deny_unknown_fields)]
 pub struct AvifConfig {
     #[serde(default = "default_avif_quality")]
@@ -380,6 +318,10 @@ pub struct CompressionConfig {
     #[serde(default)]
     pub output_format: Option<OutputFormat>,
 
+    /// Single ZIP entry, without a path. Defaults to file.<detected extension>.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip_name: Option<String>,
+
     // Quality/compression effort in 1-100; interpretation depends on the encoder.
     #[serde(default = "default_quality")]
     pub quality: u8,
@@ -429,6 +371,7 @@ impl Default for CompressionConfig {
         Self {
             input_hint: None,
             output_format: None,
+            zip_name: None,
             quality: 80,
             resize: None,
             crop: None,
@@ -465,10 +408,8 @@ impl CompressionConfig {
                 "webp settings are compatibility fields; the Rust encoder is always lossless",
             );
         }
-        if self.avif.is_some() {
-            result.add_warning(
-                "avif settings are compatibility fields; AVIF encoding is unavailable",
-            );
+        if self.avif.is_some() && self.output_format != Some(OutputFormat::Avif) {
+            result.add_warning("avif settings only apply to explicit AVIF output");
         }
         if self.png.as_ref().is_some_and(|png| png.interlaced) {
             result.add_warning("png.interlaced is a compatibility field and is ignored");
@@ -563,6 +504,8 @@ impl CompressionConfig {
             }
             if avif.speed > 10 {
                 result.add_error("avif.speed", "must be between 0 and 10");
+            } else if avif.speed > 8 && self.output_format == Some(OutputFormat::Avif) {
+                result.add_warning("the AVIF encoder caps avif.speed at 8");
             }
         }
 
@@ -619,7 +562,36 @@ impl CompressionConfig {
             result.errors.extend(conversion.errors);
             result.warnings.extend(conversion.warnings);
         }
-        if let Some(input) = input_format {
+        if let Some(name) = &self.zip_name {
+            if self.output_format != Some(OutputFormat::Zip) {
+                result.add_error("zip_name", "only available for ZIP output");
+            } else if !crate::validation::valid_zip_name(name) {
+                result.add_error("zip_name", "use a portable filename of 1–255 UTF-8 bytes, without a directory or reserved characters");
+            }
+        }
+        if self.output_format.is_some_and(OutputFormat::is_archive)
+            || input_format.is_some_and(|f| f.is_file())
+        {
+            if self.resize.is_some() || self.crop.is_some() || self.trim.is_some() {
+                result.add_error(
+                    "output_format",
+                    "archives preserve the entire file; remove crop, resize and trim",
+                );
+            }
+            if !self.preserve_metadata {
+                result.add_warning("archives preserve every byte, including metadata");
+            }
+            if self.ffmpeg.is_some()
+                || self.png.is_some()
+                || self.jpeg.is_some()
+                || self.webp.is_some()
+                || self.avif.is_some()
+                || self.gif.is_some()
+                || self.svg.is_some()
+            {
+                result.add_warning("media encoder settings do not apply to archives");
+            }
+        } else if let Some(input) = input_format {
             if self.trim.is_some() && input.is_image() {
                 result.add_warning("trim is ignored for image formats");
             }
@@ -673,6 +645,12 @@ impl CompressionConfig {
 }
 
 fn quality_to_png_compression(quality: u8) -> u8 {
-    // Map quality to lossless compression effort: 1 -> level 1, 100 -> level 9.
-    ((quality as u16 * 9) / 100).clamp(1, 9) as u8
+    // Match the PNG defaults and browser presets. High DEFLATE effort can
+    // double the runtime on large photographs for a small size improvement.
+    let level = ((u16::from(quality) * 9) / 100).clamp(1, 9) as u8;
+    if quality <= 85 {
+        level.min(6)
+    } else {
+        level
+    }
 }

@@ -2,7 +2,7 @@
 
 ## Rules
 
-1. **No tests** — no unit tests or mocks. The explicitly requested benchmark generates ignored media under `target/`; do not commit fixtures.
+1. **No tests** — no unit tests, mocks, or committed fixtures. Corpus downloads and measurement reports stay under ignored `target/`.
 2. **No dead code** — remove unused private code; retain public compatibility APIs deliberately
 3. **Pattern fidelity** — match existing architecture
 4. **Pure Rust** — no native C dependencies in the crate; audio/video use an external JS bridge
@@ -21,7 +21,7 @@
 3. `node --check` for changed JS modules; `bash -n` for changed shell scripts
 4. Describe what was verified and any unverified runtime behavior
 
-For measurement, build all targets, then run `npm run benchmark -- --repeats=3 --label=current`. See README for FFmpeg setup and report limitations.
+For measurement, build all targets, then run `npm run corpus -- --download` and `npm run eval:media -- --label=current`. Use `npm run benchmark:8k` for the pinned 8K images. See README for FFmpeg setup and report limits.
 
 ## npm releases
 
@@ -41,6 +41,6 @@ Before publishing, install the tarball in a separate consumer directory and veri
 
 - [ ] Magic bytes in `detection/mod.rs`
 - [ ] MIME in `detection/mime.rs`
-- [ ] Analyzer in `analysis/`
-- [ ] Handler in `compression/`
-- [ ] Dispatcher in `compression/mod.rs`
+- [ ] Analyzer in `analysis/` when headers carry useful metadata
+- [ ] Handler in `compression/` and an `OutputFormat` variant when encoding
+- [ ] Default output, conversion check, and dispatcher in `compression/mod.rs`

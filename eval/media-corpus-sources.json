@@ -1,0 +1,396 @@
+{
+  "photo-cherry-png": {
+    "file": "photo-cherry.png",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery/4.png",
+    "page": "https://developers.google.com/speed/webp/gallery1",
+    "credit": "Benjamin Gimmel",
+    "license": "CC BY-SA 3.0; https://creativecommons.org/licenses/by-sa/3.0/",
+    "sha256": "d1c3792e92eb6e73e5e77b0567115931aa27c2943699e3828e75833219fa553a"
+  },
+  "photo-cherry-jpg": {
+    "file": "photo-cherry.jpg",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery/4.jpg",
+    "page": "https://developers.google.com/speed/webp/gallery1",
+    "credit": "Benjamin Gimmel",
+    "license": "CC BY-SA 3.0; https://creativecommons.org/licenses/by-sa/3.0/",
+    "sha256": "5c734b26f04c8317c18e0b6c41fc940a97f8ef76ab46576d692b8a05d1de8107"
+  },
+  "photo-cherry-webp": {
+    "file": "photo-cherry.webp",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery/4.webp",
+    "page": "https://developers.google.com/speed/webp/gallery1",
+    "credit": "Benjamin Gimmel",
+    "license": "CC BY-SA 3.0; https://creativecommons.org/licenses/by-sa/3.0/",
+    "sha256": "0858d0afcb2921ded36b05586204f2459d965feb7db54cb083e3cfa059589dd9"
+  },
+  "photo-fire-png": {
+    "file": "photo-fire.png",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery/5.png",
+    "page": "https://developers.google.com/speed/webp/gallery1",
+    "credit": "Luc Viatour",
+    "license": "CC BY-SA 3.0; https://creativecommons.org/licenses/by-sa/3.0/",
+    "sha256": "d2eaa84cf81ea3737ede51fc12dee9cf1241985ac2c4f48e3c2edfd9a9bb26ae"
+  },
+  "photo-fire-jpg": {
+    "file": "photo-fire.jpg",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery/5.jpg",
+    "page": "https://developers.google.com/speed/webp/gallery1",
+    "credit": "Luc Viatour",
+    "license": "CC BY-SA 3.0; https://creativecommons.org/licenses/by-sa/3.0/",
+    "sha256": "e7273a6e8842280c3e291297f3c6e3f7d94bb4c0993d771341ec5e22532e6411"
+  },
+  "photo-fire-webp": {
+    "file": "photo-fire.webp",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery/5.webp",
+    "page": "https://developers.google.com/speed/webp/gallery1",
+    "credit": "Luc Viatour",
+    "license": "CC BY-SA 3.0; https://creativecommons.org/licenses/by-sa/3.0/",
+    "sha256": "eb4f6043f17a868cb6618a97fb5ba9a130c7f10b13b1db83fcf2df10ecbe1f23"
+  },
+  "alpha-rose-png": {
+    "file": "alpha-rose.png",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery3/1.png",
+    "page": "https://developers.google.com/speed/webp/gallery2",
+    "credit": "Jon Sullivan",
+    "license": "Public domain",
+    "sha256": "776130f3e1d2810c45e3bccc1c11fa6fbe14155e0c298dc61b0bea16cbbc1ad2"
+  },
+  "alpha-rose-webp": {
+    "file": "alpha-rose.webp",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery3/1_webp_ll.webp",
+    "page": "https://developers.google.com/speed/webp/gallery2",
+    "credit": "Jon Sullivan",
+    "license": "Public domain",
+    "sha256": "49a902b9c35bd2031bf26234c59ff369dd3ae18a3b58247285104a23346ba2d4"
+  },
+  "alpha-tux-png": {
+    "file": "alpha-tux.png",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery3/2.png",
+    "page": "https://developers.google.com/speed/webp/gallery2",
+    "credit": "Fizyplankton",
+    "license": "Public domain",
+    "sha256": "3d51a68f6474fc877a13a3b6256e3068d837ca68958823ba72965a61329734b4"
+  },
+  "alpha-tux-webp": {
+    "file": "alpha-tux.webp",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery3/2_webp_ll.webp",
+    "page": "https://developers.google.com/speed/webp/gallery2",
+    "credit": "Fizyplankton",
+    "license": "Public domain",
+    "sha256": "67d332b637d19997ca95359099067205ce28226d15320ae8f17da51e4f814c95"
+  },
+  "alpha-dice-png": {
+    "file": "alpha-dice.png",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery3/3.png",
+    "page": "https://developers.google.com/speed/webp/gallery2",
+    "credit": "POV-Ray source code contributors",
+    "license": "CC BY-SA 3.0; https://creativecommons.org/licenses/by-sa/3.0/",
+    "sha256": "4afc484c9568bc1525dc7716a653f2f9d974487f26484d7df19c18356eb4ed0f"
+  },
+  "alpha-dice-webp": {
+    "file": "alpha-dice.webp",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery3/3_webp_ll.webp",
+    "page": "https://developers.google.com/speed/webp/gallery2",
+    "credit": "POV-Ray source code contributors",
+    "license": "CC BY-SA 3.0; https://creativecommons.org/licenses/by-sa/3.0/",
+    "sha256": "764f01c6f3e50ce4002004073cc01dc9960882925cdf775a4ddb000c8ec74bf2"
+  },
+  "alpha-compass-png": {
+    "file": "alpha-compass.png",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery3/5.png",
+    "page": "https://developers.google.com/speed/webp/gallery2",
+    "credit": "Denelson83",
+    "license": "CC BY-SA 3.0; https://creativecommons.org/licenses/by-sa/3.0/",
+    "sha256": "5c7fa19b8baf42248e00871c21196dbee2418ad16a082f97d16d7fecffd11e22"
+  },
+  "alpha-compass-webp": {
+    "file": "alpha-compass.webp",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery3/5_webp_ll.webp",
+    "page": "https://developers.google.com/speed/webp/gallery2",
+    "credit": "Denelson83",
+    "license": "CC BY-SA 3.0; https://creativecommons.org/licenses/by-sa/3.0/",
+    "sha256": "6853c4f14122fe2ad8bf6926f5e294a0528c60f20f3dcbd9e9b781d6260a8850"
+  },
+  "speech-hello": {
+    "file": "speech-hello.ogg",
+    "category": "audio",
+    "url": "https://upload.wikimedia.org/wikipedia/commons/5/52/En-us-hello.ogg",
+    "page": "https://commons.wikimedia.org/wiki/File:En-us-hello.ogg",
+    "credit": "Dvortygirl",
+    "license": "Public domain",
+    "sha256": "ade8485f1cfd454e27ec1bb93cc0234d3187b2507230f72e96f46ac686e82972"
+  },
+  "speech-example": {
+    "file": "speech-example.ogg",
+    "category": "audio",
+    "url": "https://upload.wikimedia.org/wikipedia/commons/c/c8/Example.ogg",
+    "page": "https://commons.wikimedia.org/wiki/File:Example.ogg",
+    "credit": "JesseW",
+    "license": "CC BY-SA 3.0; https://creativecommons.org/licenses/by-sa/3.0/",
+    "sha256": "f57b56d8aae4c847cf01224fb45293610d801cfdac43d932b5eeab1cd318182a"
+  },
+  "piano-original": {
+    "file": "piano-original.ogg",
+    "category": "audio",
+    "evaluate": false,
+    "url": "https://upload.wikimedia.org/wikipedia/commons/7/7b/FurElise.ogg",
+    "page": "https://commons.wikimedia.org/wiki/File:FurElise.ogg",
+    "credit": "V Gao (Gaodifan), composition Ludwig van Beethoven",
+    "license": "CC0 / public domain",
+    "sha256": "8deefb57df989a2b53a6bdd3e59813b6c34d61dca666caa39e53fa9597b378e3"
+  },
+  "sintel-original": {
+    "file": "sintel-original.mp4",
+    "category": "video",
+    "evaluate": false,
+    "url": "https://media.w3.org/2010/05/sintel/trailer.mp4",
+    "page": "https://durian.blender.org/sharing/",
+    "credit": "Blender Foundation / durian.blender.org",
+    "license": "CC BY 3.0; https://creativecommons.org/licenses/by/3.0/",
+    "sha256": "b670602fa00934ca27c4351bb0efe7ea7a07fae57284e44226025eeed7c51254"
+  },
+  "bunny-original": {
+    "file": "bunny-original.mp4",
+    "category": "video",
+    "evaluate": false,
+    "url": "https://media.w3.org/2010/05/bunny/trailer.mp4",
+    "page": "https://peach.blender.org/about/",
+    "credit": "Blender Foundation / peach.blender.org",
+    "license": "CC BY 3.0; https://creativecommons.org/licenses/by/3.0/",
+    "sha256": "b2ded9ae5a20fa36ca8cec49ef923bffb5e1a51d9e8c1f8336273d2fa9d35ff0"
+  },
+  "libheif-heic": {
+    "file": "libheif.heic",
+    "category": "image",
+    "url": "https://raw.githubusercontent.com/strukturag/libheif/12a259a5882dd99d45ec5fc77e296a3b620d1e2e/examples/example.heic",
+    "page": "https://github.com/strukturag/libheif/tree/12a259a5882dd99d45ec5fc77e296a3b620d1e2e/examples",
+    "credit": "libheif project contributors",
+    "license": "Sample media license not stated separately; examples directory COPYING is MIT for software. Local evaluation only; do not infer a media redistribution license.",
+    "sha256": "7f8b363e4936c0666a25f64f3a92fda10bd8e5453be4592530b65a55dd98f3f2"
+  },
+  "libheif-avif": {
+    "file": "libheif.avif",
+    "category": "image",
+    "url": "https://raw.githubusercontent.com/strukturag/libheif/12a259a5882dd99d45ec5fc77e296a3b620d1e2e/examples/example.avif",
+    "page": "https://github.com/strukturag/libheif/tree/12a259a5882dd99d45ec5fc77e296a3b620d1e2e/examples",
+    "credit": "libheif project contributors",
+    "license": "Sample media license not stated separately; examples directory COPYING is MIT for software. Local evaluation only; do not infer a media redistribution license.",
+    "sha256": "54a0dc31d02b6f5d9d4b66027d4787861b7af15ffd8fab8eab963d10c5411469"
+  },
+  "heic-rainbow": {
+    "file": "rainbow.heic",
+    "category": "image",
+    "url": "https://raw.githubusercontent.com/strukturag/libheif/12a259a5882dd99d45ec5fc77e296a3b620d1e2e/tests/data/rainbow-451x461.heic",
+    "page": "https://github.com/strukturag/libheif/tree/12a259a5882dd99d45ec5fc77e296a3b620d1e2e/tests/data",
+    "credit": "libheif project contributors",
+    "license": "Sample media license not stated separately; project LGPL-3.0. Local evaluation only; do not infer a media redistribution license.",
+    "sha256": "4b2ce727f093944975f143ba2b39c4c64511b766d94552f8d51a755916e7f983"
+  },
+  "heic-pug": {
+    "file": "pug.heic",
+    "category": "image",
+    "url": "https://raw.githubusercontent.com/bigcat88/pillow_heif/80e066960882a36dc06860c5ff143026a331994b/tests/images/heif_other/pug.heic",
+    "page": "https://github.com/bigcat88/pillow_heif/tree/80e066960882a36dc06860c5ff143026a331994b/tests/images/heif_other",
+    "credit": "Pillow-Heif project contributors",
+    "license": "Sample media license not stated separately; project BSD-3-Clause. Local evaluation only; do not infer a media redistribution license.",
+    "sha256": "1ddce96766efbfa0f6bdf634bdab26bdeff831393df8d67f4cdc7b7a7afebc67"
+  },
+  "he-aac-original": {
+    "file": "he-aac-original.mp4",
+    "category": "audio",
+    "evaluate": false,
+    "url": "https://samples.ffmpeg.org/A-codecs/AAC/ct_nero-heaac.mp4",
+    "page": "https://samples.ffmpeg.org/A-codecs/AAC/",
+    "credit": "FFmpeg samples archive; original contributor unrecorded",
+    "license": "Sample media license not stated in the archive listing. Local evaluation only; no redistribution license inferred.",
+    "sha256": "e1890d642f7703961caa4954d59d858d755248d6118cb42c7d15c90bdf8b26a4"
+  },
+  "photo-fjord": {
+    "file": "fjord.jpg",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery/1.jpg",
+    "page": "https://developers.google.com/speed/webp/gallery1",
+    "credit": "Kjetil Birkeland Moe",
+    "license": "Google WebP gallery, reproduced with permission. Local evaluation only.",
+    "sha256": "ddbdb9cdb5f109c567d2aafd076288cd57187e7a97d94898c72591dbfe28235c"
+  },
+  "photo-kayak": {
+    "file": "kayak.webp",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery/2.webp",
+    "page": "https://developers.google.com/speed/webp/gallery1",
+    "credit": "Kjetil Birkeland Moe",
+    "license": "Google WebP gallery, reproduced with permission. Local evaluation only.",
+    "sha256": "1ac427ad555ba5898015e8b60396e1852bfc1e9cd7ae5da6dd42c85ea3e169f7"
+  },
+  "photo-parkrun": {
+    "file": "parkrun.png",
+    "category": "image",
+    "url": "https://www.gstatic.com/webp/gallery/3.png",
+    "page": "https://developers.google.com/speed/webp/gallery1",
+    "credit": "Lars Haglund / SVT Sveriges Television AB",
+    "license": "Google WebP gallery, reproduced with permission. Local evaluation only.",
+    "sha256": "3b096c425c9169e95d76e523f5c22981553c88a4b498e9fa3829b2a0d286e465"
+  },
+  "netpbm-ascii-rgb": {
+    "file": "snail.ascii.ppm",
+    "category": "image",
+    "url": "https://people.sc.fsu.edu/~jburkardt/data/ppma/snail.ascii.ppm",
+    "page": "https://people.sc.fsu.edu/~jburkardt/data/ppma/ppma.html",
+    "credit": "John Burkardt, Florida State University data collections",
+    "license": "GNU LGPL per collection page; local evaluation only.",
+    "sha256": "b7016620894e668f267e1f27b23a43ee779af1b55d60516fb73275d62611092d"
+  },
+  "netpbm-grayscale": {
+    "file": "coins.pgm",
+    "category": "image",
+    "url": "https://people.sc.fsu.edu/~jburkardt/data/pgmb/coins.pgm",
+    "page": "https://people.sc.fsu.edu/~jburkardt/data/pgmb/pgmb.html",
+    "credit": "John Burkardt, Florida State University data collections",
+    "license": "GNU LGPL per collection page; local evaluation only.",
+    "sha256": "d4cd21a60ee40b9984d1b1b2a8793a4e2bfd8eca1fa4d50e559d61de2e86591c"
+  },
+  "netpbm-monochrome": {
+    "file": "apollonian_gasket.pbm",
+    "category": "image",
+    "url": "https://people.sc.fsu.edu/~jburkardt/data/pbmb/apollonian_gasket.pbm",
+    "page": "https://people.sc.fsu.edu/~jburkardt/data/pbmb/pbmb.html",
+    "credit": "John Burkardt, Florida State University data collections",
+    "license": "GNU LGPL per collection page; local evaluation only.",
+    "sha256": "31866bab16b5d6e1dee15f49d16dfb3ca5cace1d7eba463ec669870eebc6b330"
+  },
+  "music-wv": {
+    "file": "music.wv",
+    "category": "audio",
+    "url": "https://samples.ffmpeg.org/A-codecs/lossless/luckynight.wv",
+    "page": "https://samples.ffmpeg.org/A-codecs/lossless/readme",
+    "credit": "Jody Marie Gnant, Lucky Night excerpt / FFmpeg samples archive",
+    "license": "Sample media license not stated; local evaluation only.",
+    "sha256": "e94c946cbad31706815ce55426a8b60a9c16ba8827d3aa69854192903b7a1645"
+  },
+  "music-ape": {
+    "file": "music.ape",
+    "category": "audio",
+    "url": "https://samples.ffmpeg.org/A-codecs/lossless/luckynight.ape",
+    "page": "https://samples.ffmpeg.org/A-codecs/lossless/readme",
+    "credit": "Jody Marie Gnant, Lucky Night excerpt / FFmpeg samples archive",
+    "license": "Sample media license not stated; local evaluation only.",
+    "sha256": "6a7b79a6d530e9847c18119d627bd43c8d27dcefb3ec7ec979b9b6306e34ac15"
+  },
+  "music-tta": {
+    "file": "music.tta",
+    "category": "audio",
+    "url": "https://samples.ffmpeg.org/A-codecs/lossless/luckynight.tta",
+    "page": "https://samples.ffmpeg.org/A-codecs/lossless/readme",
+    "credit": "Jody Marie Gnant, Lucky Night excerpt / FFmpeg samples archive",
+    "license": "Sample media license not stated; local evaluation only.",
+    "sha256": "8bc3603af61b7a059e064aaca0b93bb5ef43e5a61f249f886bf9cbea3b73a953"
+  },
+  "music-m4a": {
+    "file": "music.m4a",
+    "category": "audio",
+    "url": "https://samples.ffmpeg.org/A-codecs/lossless/luckynight.m4a",
+    "page": "https://samples.ffmpeg.org/A-codecs/lossless/readme",
+    "credit": "Jody Marie Gnant, Lucky Night excerpt / FFmpeg samples archive",
+    "license": "Sample media license not stated; local evaluation only.",
+    "sha256": "1a4de5ef5d462456af60cc0a7902965b51a81a8f8e41f90e74985416daeb36b6"
+  },
+  "sintel-theora": {
+    "file": "sintel.ogv",
+    "category": "video",
+    "url": "https://media.w3.org/2010/05/sintel/trailer.ogv",
+    "page": "https://durian.blender.org/sharing/",
+    "credit": "Blender Foundation / durian.blender.org",
+    "license": "CC BY 3.0; https://creativecommons.org/licenses/by/3.0/",
+    "sha256": "f41345321f5a57dcf422bf219a4364fa678e1cae238e5dd7be257806a1f47e98"
+  },
+  "rfc-1952": {
+    "file": "rfc1952.txt",
+    "category": "file",
+    "url": "https://www.rfc-editor.org/rfc/rfc1952.txt",
+    "page": "https://www.rfc-editor.org/info/rfc1952",
+    "credit": "RFC 1952 authors / RFC Editor",
+    "license": "See copyright notice in the document. Local evaluation only.",
+    "sha256": "164ef0897b4cbec63abf1b57f069f3599bd0fb7c72c2a4dee21bd7e03ec9af67"
+  },
+  "rfc-9110": {
+    "file": "rfc9110.pdf",
+    "category": "file",
+    "url": "https://www.rfc-editor.org/rfc/rfc9110.pdf",
+    "page": "https://www.rfc-editor.org/info/rfc9110",
+    "credit": "RFC 9110 authors / RFC Editor",
+    "license": "See copyright notice in the document. Local evaluation only.",
+    "sha256": "60b30efa1048900833d1758440247fe8ac85a3134f2327388dcb24e07d814c89"
+  },
+  "registry-csv": {
+    "file": "application.csv",
+    "category": "file",
+    "url": "https://www.iana.org/assignments/media-types/application.csv",
+    "page": "https://www.iana.org/assignments/media-types/media-types.xhtml",
+    "credit": "IANA Media Types registry",
+    "license": "Local evaluation only; registry contents may change.",
+    "sha256": "712a14d62033cf296dd757065dbe1b37aa5e69b8667a742d024f83871fde4feb"
+  },
+  "registry-xml": {
+    "file": "media-types.xml",
+    "category": "file",
+    "url": "https://www.iana.org/assignments/media-types/media-types.xml",
+    "page": "https://www.iana.org/assignments/media-types/media-types.xhtml",
+    "credit": "IANA Media Types registry",
+    "license": "Local evaluation only; registry contents may change.",
+    "sha256": "ab248eb0ff9d77c672faaeac3e9d360b38082d3927a844f6eba7bfd711ae0d88"
+  },
+  "countries-zip": {
+    "file": "countries.zip",
+    "category": "file",
+    "url": "https://naturalearth.s3.amazonaws.com/110m_cultural/ne_110m_admin_0_countries.zip",
+    "page": "https://www.naturalearthdata.com/downloads/110m-cultural-vectors/110m-admin-0-countries/",
+    "credit": "Natural Earth, 1:110m Admin 0 Countries",
+    "license": "Public domain",
+    "sha256": "0f243aeac8ac6cf26f0417285b0bd33ac47f1b5bdb719fd3e0df37d03ea37110"
+  },
+  "moon-8k": {
+    "file": "moon-8k.tif",
+    "category": "8k",
+    "label": "Moon · textured surface",
+    "url": "https://svs.gsfc.nasa.gov/vis/a000000/a004700/a004720/lroc_color_poles_8k.tif",
+    "page": "https://svs.gsfc.nasa.gov/4720/",
+    "credit": "NASA's Scientific Visualization Studio; LRO/LROC; Ernie Wright",
+    "license": "See NASA media usage guidelines and source credits.",
+    "sha256": "4af8b0cd4d50c30851359d98e7e72040240dd8d03256b58b345b5b76e9edb4ef"
+  },
+  "stars-8k": {
+    "file": "stars-8k.jpg",
+    "category": "8k",
+    "label": "Stars · fine detail",
+    "url": "https://svs.gsfc.nasa.gov/vis/a000000/a003800/a003895/starmap_8k.jpg",
+    "page": "https://svs.gsfc.nasa.gov/3895/",
+    "credit": "NASA/Goddard Space Flight Center Scientific Visualization Studio; Ernie Wright and Tom Bridgman",
+    "license": "See NASA media usage guidelines and source credits.",
+    "sha256": "ec28e645863d55d4c0513a07fc846eaf06fc4f4b2246e4a6b10535f990309360"
+  },
+  "grid-8k": {
+    "file": "grid-8k.tif",
+    "category": "8k",
+    "label": "Coordinate grid · line art",
+    "url": "https://svs.gsfc.nasa.gov/vis/a000000/a003800/a003895/celestial_grid.tif",
+    "page": "https://svs.gsfc.nasa.gov/3895/",
+    "credit": "NASA/Goddard Space Flight Center Scientific Visualization Studio; Ernie Wright and Tom Bridgman",
+    "license": "See NASA media usage guidelines and source credits.",
+    "sha256": "70d9886f9e6fed3034be095aa93d52f957f13e997ee2fd528d079cca7c020923"
+  }
+}

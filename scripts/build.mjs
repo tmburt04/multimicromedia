@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { copyFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const [requested = 'web', profile = 'release', ...extra] = process.argv.slice(2);
@@ -14,4 +15,11 @@ for (const selected of target === 'all' ? ['web', 'nodejs', 'bundler'] : [target
     { cwd: fileURLToPath(new URL('../', import.meta.url)), stdio: 'inherit', windowsHide: true });
     if (result.error) console.error(`Unable to run wasm-pack: ${result.error.message}`);
     if (result.status !== 0) process.exit(result.status ?? 1);
+    if (target === 'all' && selected === 'web') {
+        // Refresh the single-target entry point so an older standalone build
+        // cannot shadow the new all-target browser build in the bench.
+        for (const name of ['mmm-js.js', 'mmm-js_bg.wasm', 'mmm-js.d.ts', 'mmm-js_bg.wasm.d.ts', 'package.json']) {
+            copyFileSync(new URL(`../pkg/web/${name}`, import.meta.url), new URL(`../pkg/${name}`, import.meta.url));
+        }
+    }
 }

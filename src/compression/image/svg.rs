@@ -1,111 +1,106 @@
-use crate::analysis::svg::iter_embedded_images;
-use crate::config::{CompressionConfig, OutputFormat};
+use crate::analysis::svg::{iter_embedded_images, parse_svg};
+use crate::config::CompressionConfig;
+use crate::detection::FileFormat;
 use crate::error::{CompressionError, Result};
 use base64::Engine;
 
 pub async fn compress_svg(data: &[u8], config: &CompressionConfig) -> Result<Vec<u8>> {
-    let cfg = config.get_svg_config();
+    Ok(encode_svg(data, config)
+        .await?
+        .unwrap_or_else(|| data.to_vec()))
+}
 
-    let svg_text = std::str::from_utf8(data).map_err(|_| CompressionError::DecodeFailed {
-        format: "SVG".to_string(),
-        detail: "invalid UTF-8".to_string(),
+pub(crate) async fn encode_svg(data: &[u8], config: &CompressionConfig) -> Result<Option<Vec<u8>>> {
+    let cfg = config.get_svg_config();
+    let text = std::str::from_utf8(data).map_err(|_| CompressionError::DecodeFailed {
+        format: "SVG".into(),
+        detail: "invalid UTF-8".into(),
     })?;
 
-    // Release the XML tree before allocating decoded embedded image buffers.
-    {
-        let doc =
-            roxmltree::Document::parse(svg_text).map_err(|e| CompressionError::DecodeFailed {
-                format: "SVG".into(),
-                detail: e.to_string(),
-            })?;
-        if doc.root_element().tag_name().name() != "svg" {
-            return Err(CompressionError::DecodeFailed {
-                format: "SVG".into(),
-                detail: "root element must be svg".into(),
-            });
+    // Parse once, then release the tree before working on any embedded raster.
+    let stripped = {
+        let doc = parse_svg(text)?;
+        let mut stripped = None;
+        if cfg.minify && cfg.remove_comments {
+            let mut offset = 0;
+            for node in doc.descendants().filter(|node| node.is_comment()) {
+                let range = node.range();
+                let output = stripped.get_or_insert_with(String::new);
+                output
+                    .try_reserve_exact(text.len() - output.len())
+                    .map_err(|_| CompressionError::MemoryLimitExceeded)?;
+                output.push_str(&text[offset..range.start]);
+                offset = range.end;
+            }
+            if let Some(output) = &mut stripped {
+                output.push_str(&text[offset..]);
+            }
         }
-    }
-    let mut output = if cfg.compress_embedded_images {
-        compress_embedded_images(svg_text, config).await
-    } else {
-        svg_text.to_owned()
+        stripped
     };
 
-    if cfg.minify && cfg.remove_comments {
-        output = remove_comments(&output)?;
+    if cfg.compress_embedded_images {
+        let source = stripped.as_deref().unwrap_or(text);
+        if let Some(output) = compress_embedded_images(source, config).await? {
+            return Ok(Some(output.into_bytes()));
+        }
     }
-
-    Ok(if output.len() <= data.len() {
-        output.into_bytes()
-    } else {
-        data.to_vec()
-    })
+    Ok(stripped.map(String::into_bytes))
 }
 
-async fn compress_embedded_images(svg_text: &str, config: &CompressionConfig) -> String {
-    let engine = base64::engine::general_purpose::STANDARD;
-    let mut embedded_config = config.clone();
-    embedded_config.crop = None;
-    embedded_config.resize = None;
-    embedded_config.output_format = None;
-    let config = &embedded_config;
-    let mut output = String::with_capacity(svg_text.len());
+async fn compress_embedded_images(
+    text: &str,
+    config: &CompressionConfig,
+) -> Result<Option<String>> {
+    let mut embedded = config.clone();
+    embedded.crop = None;
+    embedded.resize = None;
+    embedded.output_format = None;
+    let mut output = String::new();
     let mut offset = 0;
 
-    // Decode, recompress and replace one embedded image at a time. No collection
-    // of decoded images or replacement strings survives across iterations.
-    for img in iter_embedded_images(svg_text.as_bytes()) {
-        let compressed = match img.format.as_str() {
-            "png" => super::compress_png(&img.data, config).await,
-            "jpeg" | "jpg" => {
-                super::compress_jpeg(&img.data, config, Some(OutputFormat::Jpeg)).await
-            }
-            "webp" => super::compress_webp(&img.data, config, Some(OutputFormat::Webp)).await,
-            "gif" => compress_embedded_gif(&img.data, config).await,
-            _ => continue,
-        };
-        let Ok(compressed) = compressed else { continue };
-        if compressed.len() >= img.data.len() {
+    // A failed or mislabeled embedded image is left intact. Only allocate an
+    // output string once a replacement is known to save bytes.
+    for img in iter_embedded_images(text.as_bytes()) {
+        let format = FileFormat::from_extension(img.format);
+        if !matches!(
+            format,
+            FileFormat::Png | FileFormat::Jpeg | FileFormat::Webp | FileFormat::Gif
+        ) || FileFormat::detect(&img.data) != format
+        {
             continue;
         }
-        let mime = crate::detection::FileFormat::detect(&compressed).mime_type();
-        let prefix = format!("data:{mime};base64,");
-        let Some(encoded_len) = base64::encoded_len(compressed.len(), true) else {
+        let Ok(info) = crate::analysis::analyze_file(&img.data) else {
             continue;
         };
-        if encoded_len.saturating_add(prefix.len()) >= img.length {
+        let Ok(Some(bytes)) = super::encode_candidate(&img.data, &info, &embedded).await else {
+            continue;
+        };
+        if bytes.len() >= img.data.len() || FileFormat::detect(&bytes) != format {
             continue;
         }
-        output.push_str(&svg_text[offset..img.offset]);
+        let prefix = format!("data:{};base64,", format.mime_type());
+        let Some(len) = base64::encoded_len(bytes.len(), true) else {
+            continue;
+        };
+        if len.saturating_add(prefix.len()) >= img.length {
+            continue;
+        }
+        if offset == 0 {
+            output
+                .try_reserve_exact(text.len())
+                .map_err(|_| CompressionError::MemoryLimitExceeded)?;
+        }
+        output.push_str(&text[offset..img.offset]);
         output.push_str(&prefix);
-        engine.encode_string(&compressed, &mut output);
+        base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut output);
         offset = img.offset + img.length;
     }
-    output.push_str(&svg_text[offset..]);
-    output
-}
-
-async fn compress_embedded_gif(data: &[u8], config: &CompressionConfig) -> Result<Vec<u8>> {
-    let analysis = crate::analysis::analyze_file(data)?;
-    super::compress_gif(data, &analysis, config).await
-}
-
-fn remove_comments(svg_text: &str) -> Result<String> {
-    let doc = roxmltree::Document::parse(svg_text).map_err(|e| CompressionError::DecodeFailed {
-        format: "SVG".into(),
-        detail: e.to_string(),
-    })?;
-    // XML text whitespace, IDs, URLs, CSS and data URIs are semantically significant.
-    // Remove only parsed comments; source ranges are UTF-8 byte offsets.
-    let mut output = String::with_capacity(svg_text.len());
-    let mut offset = 0;
-    for node in doc.descendants().filter(|node| node.is_comment()) {
-        let range = node.range();
-        output.push_str(&svg_text[offset..range.start]);
-        offset = range.end;
+    if offset == 0 {
+        return Ok(None);
     }
-    output.push_str(&svg_text[offset..]);
-    Ok(output)
+    output.push_str(&text[offset..]);
+    Ok(Some(output))
 }
 
 /// Heuristic only; does not run the encoder or account for actual comment lengths.

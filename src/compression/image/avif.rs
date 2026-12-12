@@ -1,6 +1,7 @@
-use crate::compression::audio::{execute_ffmpeg, is_ffmpeg_available};
+use crate::compression::audio::{append_trim_args, encode_bounded, execute_ffmpeg};
 use crate::config::{CompressionConfig, OutputFormat};
 use crate::error::{CompressionError, Result};
+use image::DynamicImage;
 
 pub async fn compress_avif(
     data: &[u8],
@@ -15,26 +16,131 @@ pub(super) async fn transcode_heif(
     config: &CompressionConfig,
     output: OutputFormat,
 ) -> Result<Vec<u8>> {
-    if output == OutputFormat::Avif {
-        return Err(CompressionError::UnsupportedFormat {
-            detected: "AVIF output".into(),
-            fallback: Some("PNG, JPEG, or WebP".into()),
+    let info = if crate::detection::FileFormat::detect(data) == crate::detection::FileFormat::Avif {
+        analyze_avif(data)
+    } else {
+        analyze_heic(data)
+    };
+    if !info.is_valid {
+        return Err(CompressionError::DecodeFailed {
+            format: "HEIF".into(),
+            detail: "invalid HEIF container".into(),
         });
     }
-    if !is_ffmpeg_available() {
-        return Err(CompressionError::FfmpegUnavailable);
+    if info.has_grid || info.is_sequence || info.has_alpha {
+        if config.output_format.is_some() || config.resize.is_some() || config.crop.is_some() {
+            return Err(CompressionError::UnsupportedFormat {
+                detected: "HEIF grid, sequence or alpha plane".into(),
+                fallback: Some("a decoder that preserves all tiles, frames and alpha".into()),
+            });
+        }
+        return Ok(data.to_vec());
     }
-    let args = ["-frames:v", "1", "-c:v", "png", "-f", "image2"].map(String::from);
+    let img = decode_frame(data, config, false).await?;
+    let encoded = super::transform_and_encode(
+        img,
+        super::RasterMetadata::default(),
+        output,
+        config,
+        data.len(),
+    )
+    .await?;
+    Ok(encoded.unwrap_or_else(|| data.to_vec()))
+}
+
+/// Decode one display frame. Uppercase V excludes attached artwork on videos.
+pub(super) async fn decode_frame(
+    data: &[u8],
+    config: &CompressionConfig,
+    video: bool,
+) -> Result<DynamicImage> {
+    let mut args = Vec::new();
+    if video {
+        append_trim_args(&mut args, config);
+        args.extend(["-map".into(), "0:V:0".into()]);
+    }
+    args.extend(
+        [
+            "-an",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "png",
+            "-compression_level",
+            "1",
+            "-f",
+            "image2",
+        ]
+        .map(String::from),
+    );
     let decoded = execute_ffmpeg(data, &args).await?;
-    let decoded_image = super::decode_image(&decoded)?;
-    drop(decoded);
-    let image = super::apply_transforms(decoded_image, config)?;
-    let encoded = super::encode_image(&image, output, config)?;
-    Ok(if encoded.len() <= data.len() {
-        encoded
-    } else {
-        data.to_vec()
-    })
+    if !decoded.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(CompressionError::FfmpegFailed {
+            detail: "expected a decoded PNG frame".into(),
+        });
+    }
+    super::decode_image(&decoded)
+}
+
+pub(crate) fn avif_args(config: &CompressionConfig) -> Vec<String> {
+    let settings = config.get_avif_config();
+    let crf = (u16::from(100 - settings.quality.min(100)) * 63 + 50) / 100;
+    let mut args = [
+        "-frames:v",
+        "1",
+        "-an",
+        "-c:v",
+        "libaom-av1",
+        "-still-picture",
+        "1",
+        "-pix_fmt",
+        "yuv420p",
+        "-threads",
+        "2",
+        "-f",
+        "avif",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.extend([
+        "-crf".into(),
+        crf.to_string(),
+        "-cpu-used".into(),
+        settings.speed.min(8).to_string(),
+    ]);
+    if !config.preserve_metadata {
+        args.extend(["-map_metadata".into(), "-1".into()]);
+    }
+    args
+}
+
+/// Use a fast, lossless intermediate only when the image needs normalization.
+pub(super) fn prepare_avif(img: &DynamicImage) -> Result<Vec<u8>> {
+    if super::has_transparency(img) {
+        return Err(CompressionError::InvalidConfig {
+            field: "output_format".into(),
+            reason: "the AVIF bridge cannot preserve transparent pixels; use PNG or WebP".into(),
+        });
+    }
+    super::png::bridge_frame(img)
+}
+
+pub(super) async fn encode_avif(
+    data: &[u8],
+    limit: usize,
+    config: &CompressionConfig,
+) -> Result<Option<Vec<u8>>> {
+    crate::progress::stage("avif", "Encoding AVIF", "Writing one AV1 still image.");
+    let encoded = encode_bounded(data, &avif_args(config), limit).await?;
+    if encoded
+        .as_ref()
+        .is_some_and(|bytes| !crate::detection::isobmff_brands(bytes).any(|brand| brand == b"avif"))
+    {
+        return Err(CompressionError::FfmpegFailed {
+            detail: "the bridge did not return an AVIF still image".into(),
+        });
+    }
+    Ok(encoded)
 }
 
 /// Analyze AVIF file structure (ISOBMFF container)
@@ -78,8 +184,9 @@ fn analyze_isobmff(data: &[u8], valid_brands: &[&[u8; 4]]) -> IsobmffInfo {
     }
     info.bit_depth = properties.bit_depth;
     info.channels = properties.channels;
-    info.has_alpha = properties.channels >= 4;
+    info.has_alpha = properties.has_alpha || properties.channels >= 4;
     info.is_hdr = properties.hdr == Some(true);
+    info.has_grid = properties.has_grid;
     info
 }
 
@@ -89,7 +196,9 @@ struct ImageProperties {
     ambiguous_dimensions: bool,
     bit_depth: u8,
     channels: u8,
+    has_alpha: bool,
     hdr: Option<bool>,
+    has_grid: bool,
 }
 
 fn read_property_boxes(
@@ -127,6 +236,25 @@ fn read_property_boxes(
         let kind = &bytes[4..8];
         let payload = &bytes[header_size..box_size];
         match kind {
+            b"iinf" => {
+                let Some(&version) = payload.first() else {
+                    return false;
+                };
+                let Some(children) = payload.get(if version == 0 { 6 } else { 8 }..) else {
+                    return false;
+                };
+                if !read_property_boxes(children, depth + 1, remaining, properties) {
+                    return false;
+                }
+            }
+            b"infe" if !payload.is_empty() => {
+                let item_type = match payload[0] {
+                    2 => payload.get(8..12),
+                    3 => payload.get(10..14),
+                    _ => None,
+                };
+                properties.has_grid |= item_type == Some(b"grid");
+            }
             b"meta" => {
                 let Some(children) = payload.get(4..) else {
                     return false;
@@ -161,6 +289,17 @@ fn read_property_boxes(
                 properties.channels = properties.channels.max(channels);
                 properties.bit_depth = depths.iter().copied().fold(properties.bit_depth, u8::max);
             }
+            // Alpha is often a separate monochrome item, not channel four in pixi.
+            b"auxC" if payload.len() > 4 => {
+                let kind = payload[4..].split(|byte| *byte == 0).next();
+                properties.has_alpha |= matches!(
+                    kind,
+                    Some(
+                        b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
+                            | b"urn:mpeg:hevc:2015:auxid:1"
+                    )
+                );
+            }
             b"colr" if payload.len() >= 11 && &payload[..4] == b"nclx" => {
                 let primaries = u16::from_be_bytes([payload[4], payload[5]]);
                 let transfer = u16::from_be_bytes([payload[6], payload[7]]);
@@ -184,6 +323,7 @@ pub struct IsobmffInfo {
     pub is_sequence: bool,
     pub has_alpha: bool,
     pub is_hdr: bool,
+    pub has_grid: bool,
 }
 
 /// Legacy alias for compatibility

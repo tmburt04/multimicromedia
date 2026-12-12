@@ -1,10 +1,13 @@
 use super::{AvifConfig, GifConfig, JpegConfig, PngConfig, SvgConfig, WebpConfig};
 
+/// Inclusive input ceiling, independent of decoded image and encoder workspace.
+pub const MAX_INPUT_SIZE_MB: u32 = 200;
+pub const MAX_INPUT_BYTES: usize = MAX_INPUT_SIZE_MB as usize * 1024 * 1024;
+
 /// Budget used by image allocation guards, not a process-wide memory cap.
-pub const MAX_WASM_MEMORY_MB: u32 = 256;
+/// Allows 512 MiB decoded buffers and quantization of an 8192 × 8192 RGBA image.
+pub const MAX_WASM_MEMORY_MB: u32 = 2048;
 pub const DEFAULT_CHUNK_SIZE_MB: u32 = 64;
-/// Legacy advisory threshold; the main dispatcher only enforces output <= input.
-pub const COMPRESSION_THRESHOLD_PCT: f64 = 1.0;
 
 /// Suggested settings; fields unsupported by current encoders remain inactive.
 pub struct FormatDefaults;

@@ -2,7 +2,7 @@
 name = "mmm"
 version = "0.2.1"
 edition = "2021"
-description = "multimicromedia — client-side media compression via WASM"
+description = "multimicromedia — local file compression and media conversion via WASM"
 license = "MIT"
 repository = "https://github.com/tmburt04/multimicromedia"
 
@@ -36,10 +36,17 @@ image = { version = "0.25", default-features = false, features = [
     "bmp",
     "tiff",
     "ico",
+    "pnm",
+    "qoi",
+    "tga",
+    "ff",
 ] }
-png = "0.17"
+png = "0.18"
+zune-jpeg = { version = "0.5", default-features = false }
+qoi = "0.4"
+tiff = { version = "0.11", default-features = false, features = ["deflate"] }
 color_quant = "1.1"
-gif = "0.13"
+gif = "0.14"
 
 # SVG processing
 roxmltree = "0.20"
@@ -51,6 +58,7 @@ serde_json = "1"
 # Utilities
 base64 = "0.22"
 crc32fast = "1.4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 thiserror = "2"
 console_error_panic_hook = "0.1"
 regex = "1"

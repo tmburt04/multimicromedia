@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Accept encoded inputs through 200 MiB inclusive. Stream ordered chunks into one reserved WASM buffer with `CompressionInput`. Reuse file analysis across validation and compression.
+- Encode eligible lossless PNGs by row and untransformed packed 8-bit or 16-bit TIFFs by strip when converting to PNG. Reduce copies in JPEG decoding, result access and browser downloads. Compute only the visible region for cover resizing.
+- Change the default lossless PNG effort at quality 80 to level 6. For more compression effort, set `png.compression_level` to 9. Explicit levels still take precedence. See [measurements](eval/README.md) for the size and time tradeoff.
+- Add gzip and single-file ZIP for arbitrary inputs, additional raster encoders and FFmpeg-backed AVIF still output. Expand detection of image, audio, video and archive formats.
+- Normalize supported EXIF orientation, preserve supported color profiles, resize transparency with premultiplied alpha and composite JPEG on white. Preserve multi-image content or reject unsupported transforms. Keep indexed GIF frames when possible.
+- Improve audio and video codec defaults, validate known channel layouts and PCM precision, and preserve more high-bit-depth video configurations. Bound FFmpeg queues and report the failed processing phase.
+- Report `format_out`, `unchanged` and warnings when the size ceiling prevents a conversion. Provide structured errors and recovery hints for invalid input and unsupported settings.
+- Move browser work into a cancellable worker with sequential batches, lazy FFmpeg loading, progress and before/after comparisons. Keep corpus and 8K measurements in the reusable runners and generated files under `target/`.
+
 ## [0.2.1] — 2026-09-09
 
 - Fix PNG quantization being ignored after resize, crop and conversion to PNG. All still PNG encoding paths now consider the configured palette candidate.
